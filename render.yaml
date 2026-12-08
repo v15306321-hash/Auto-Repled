@@ -15,6 +15,10 @@ services:
         value: gemini-3.8-flash
       - key: MODEL_WAIT_SECONDS
         value: "180"
+      - key: MODEL_ROUNDS
+        value: "5"
+      - key: ROUND_PAUSE_MINUTES
+        value: "10"
       - key: DEEPSEEK_API_KEY
         sync: false
       - key: DEEPSEEK_MODEL

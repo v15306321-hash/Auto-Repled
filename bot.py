@@ -41,6 +41,8 @@ GEMINI_MODELS = [m.strip() for m in os.environ.get(
 if os.environ.get("GEMINI_MODEL"):  # старая настройка: одна модель — ставим её первой
     GEMINI_MODELS = [os.environ["GEMINI_MODEL"]] + [m for m in GEMINI_MODELS if m != os.environ["GEMINI_MODEL"]]
 MODEL_WAIT_SECONDS = float(os.environ.get("MODEL_WAIT_SECONDS", "180"))  # сколько перебирать модели
+MODEL_ROUNDS = int(os.environ.get("MODEL_ROUNDS", "5"))                    # сколько обходов до уведомления
+ROUND_PAUSE_MINUTES = float(os.environ.get("ROUND_PAUSE_MINUTES", "10"))    # пауза между обходами
 DEEPSEEK_MODEL = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat")
 CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-haiku-5-5")
 PAUSE_MINUTES = int(os.environ.get("PAUSE_MINUTES", "30"))  # молчать, если владелец сам ответил
@@ -269,11 +271,25 @@ async def reply(chat_id: int, conn_id: str):
     if not msgs or msgs[-1]["role"] != "user":
         return
 
-    if openai_client:
-        answer = await ask_openai(msgs, system_prompt)
-    else:
-        answer = await ask_claude(msgs, system_prompt)
+    # Обход: перебор всех моделей до MODEL_WAIT_SECONDS. Если никто не ответил — пауза
+    # ROUND_PAUSE_MINUTES и новый обход, всего MODEL_ROUNDS раз. Если клиент за это время
+    # напишет ещё или вы ответите сами, эта задача отменится (см. cancel_pending).
+    answer = None
+    for attempt in range(1, MODEL_ROUNDS + 1):
+        if openai_client:
+            answer = await ask_openai(msgs, system_prompt)
+        else:
+            answer = await ask_claude(msgs, system_prompt)
+        if answer:
+            if attempt > 1:
+                logging.info("Чат %s: ответ получен на обходе %d из %d", chat_id, attempt, MODEL_ROUNDS)
+            break
+        if attempt < MODEL_ROUNDS:
+            logging.warning("Чат %s: обход %d из %d без ответа, следующий через %g мин",
+                            chat_id, attempt, MODEL_ROUNDS, ROUND_PAUSE_MINUTES)
+            await asyncio.sleep(ROUND_PAUSE_MINUTES * 60)
     if not answer:
+        logging.error("Чат %s: ни одного ответа за %d обходов", chat_id, MODEL_ROUNDS)
         await notify_owner_failure(conn_id, chat_id)
         return
 
