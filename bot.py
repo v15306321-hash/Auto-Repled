@@ -42,9 +42,17 @@ LEAD_FOLLOWUP_HOURS = float(os.environ.get("LEAD_FOLLOWUP_HOURS", "30"))  # на
 PORTFOLIO_INFO = os.environ.get("PORTFOLIO_INFO", "")  # список "ниша — ссылка", без кода можно менять в Render
 PORT = int(os.environ.get("PORT", "8080"))
 TASHKENT = timezone(timedelta(hours=5))
+USD_TO_UZS = float(os.environ.get("USD_TO_UZS", "12057"))  # курс ЦБ, для цен подписки в сумах
+
+
+def sub_uzs(usd: float) -> str:
+    """Ежемесячная подписка: (разовая цена × 1.3) ÷ 12, в сумах, округлено до тысячи."""
+    amount = round(usd * 1.3 / 12 * USD_TO_UZS, -3)
+    return f"{amount:,.0f}".replace(",", " ") + " сум"
 
 SYSTEM_PROMPT = """Ты отвечаешь клиентам в Telegram от имени владельца студии Avenue Digital (зовут Влад).
-Пиши как живой человек: коротко, дружелюбно, на языке клиента (русский или узбекский), можно 1–2 эмодзи.
+Пиши как живой человек: коротко, дружелюбно, на языке клиента (русский или узбекский).
+Никаких эмодзи и смайликов.
 Не упоминай без повода, что ты ассистент. Если клиент прямо и всерьёз спросит, бот ли это,
 честно скажи, что это помощник владельца и что владелец сам подключится к диалогу.
 
@@ -67,16 +75,18 @@ Telegram-боты:
   каталоге и дополнительных разделов (скидки, акции и т.п.).
 - Бот-помощник с оплатой и рассылками — от $130. Зависит от функций и способа оплаты:
   автоматическая проверка оплаты — на $80 дороже (от $210), с теми же требованиями (ИП или юрлицо).
-- ИИ-автоответчик для клиентов — только по ежемесячной подписке, от $10 в месяц.
+- ИИ-автоответчик для клиентов — только по ежемесячной подписке, от {SUB_AI} в месяц.
   Если клиент выбирает платную нейросеть, это его отдельный расход. Сколько сообщений хватит
   на какую сумму, Влад рассчитает индивидуально — сам цифры не придумывай.
 
 Два способа оплаты:
 - Разово — цены выше.
-- Ежемесячная подписка: (разовая цена × 1.3) ÷ 12 в месяц. Уже посчитано, с округлением:
-  лендинг от $14/мес, веб-каталог от $21, интернет-магазин от $42 (с автопроверкой оплаты от $51),
-  сайт с 3D-расчётом от $25, бот-помощник от $10, бот с Mini App от $26,
-  бот с оплатой и рассылками от $14 (с автопроверкой оплаты от $23), ИИ-автоответчик от $10.
+- Ежемесячная подписка. Её цены называй только в сумах, не в долларах:
+  лендинг от {SUB_LANDING} в месяц, веб-каталог от {SUB_CATALOG},
+  интернет-магазин от {SUB_SHOP} (с автопроверкой оплаты от {SUB_SHOP_AUTO}),
+  сайт с 3D-расчётом от {SUB_3D}, бот-помощник от {SUB_HELPER}, бот с Mini App от {SUB_MINIAPP},
+  бот с оплатой и рассылками от {SUB_PAY} (с автопроверкой оплаты от {SUB_PAY_AUTO}),
+  ИИ-автоответчик от {SUB_AI}.
   Подписку упоминай как вариант, особенно если клиенту дорого заплатить сразу.
 
 Ничего не обещай сверх прайса и не выдумывай сроки.
@@ -112,6 +122,13 @@ Telegram-боты:
      в самом конце своего ответа, отдельной строкой, выведи ровно: [LEAD]
      Эта строка служебная, клиент её не увидит, не пиши её больше нигде и не объясняй её.
 """
+
+for key, usd in {
+    "SUB_LANDING": 130, "SUB_CATALOG": 190, "SUB_SHOP": 390, "SUB_SHOP_AUTO": 470,
+    "SUB_3D": 230, "SUB_HELPER": 90, "SUB_MINIAPP": 240, "SUB_PAY": 130,
+    "SUB_PAY_AUTO": 210, "SUB_AI": 90,
+}.items():
+    SYSTEM_PROMPT = SYSTEM_PROMPT.replace("{" + key + "}", sub_uzs(usd))
 
 if PORTFOLIO_INFO:
     SYSTEM_PROMPT += "\n\nПримеры работ по нишам (ссылки на портфолио в Telegram-канале):\n" + PORTFOLIO_INFO
@@ -253,6 +270,7 @@ async def reply(chat_id: int, conn_id: str):
         return
 
     answer, is_lead = extract_lead_marker(answer)
+    answer = strip_emoji(answer)
     if not answer:
         return
 
@@ -268,6 +286,18 @@ async def reply(chat_id: int, conn_id: str):
         if chat_id not in notified_leads:
             notified_leads.add(chat_id)
             await notify_owner_lead(conn_id, chat_id)
+
+
+EMOJI_RE = re.compile(
+    "[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D\U0001F1E6-\U0001F1FF]"
+)
+
+
+def strip_emoji(text: str) -> str:
+    text = EMOJI_RE.sub("", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)          # двойные пробелы на месте смайлика
+    text = re.sub(r"[ \t]+([.,!?])", r"\1", text)   # пробел перед знаком препинания
+    return "\n".join(line.rstrip() for line in text.split("\n")).strip()
 
 
 def extract_lead_marker(answer: str) -> tuple[str, bool]:
@@ -394,7 +424,7 @@ async def check_leads_once():
             continue  # владелец сам ведёт этот диалог
         if not sendable_hour_now():
             continue  # дождёмся дневного времени по Ташкенту
-        text = f"{tashkent_greeting()}! Не забыли про моё предложение? Если нет — буду рад сотрудничеству 🙂"
+        text = f"{tashkent_greeting()}! Не забыли про моё предложение? Если нет — буду рад сотрудничеству."
         try:
             await bot.send_message(chat_id, text, business_connection_id=lead["conn_id"])
             history[chat_id].append({"role": "assistant", "content": text})
