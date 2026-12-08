@@ -169,7 +169,7 @@ async def ask_openai(msgs) -> str | None:
         logging.exception("Модель недоступна (сеть)")
         return None
     except openai.APIStatusError as e:
-        logging.error("Ошибка API %s: %s", e.status_code, e.message)
+        logging.error("Ошибка API %s: %s | %s", e.status_code, e.message, getattr(e, "body", ""))
         return None
 
     choice = resp.choices[0]
