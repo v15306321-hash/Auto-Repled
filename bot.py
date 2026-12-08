@@ -4,16 +4,19 @@ Avenue Digital — бизнес-бот: отвечает клиентам в л�
 Стек: aiogram 3 + openai/anthropic SDK, вебхук (под Render Web Service).
 """
 import os
+import re
 import time
 import hashlib
 import asyncio
 import logging
+from datetime import datetime, timezone, timedelta
 from collections import defaultdict, deque
 
 import anthropic
 import openai
 from aiohttp import web
 from aiogram import Bot, Dispatcher
+from aiogram.filters import CommandStart
 from aiogram.types import Message, BusinessConnection
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from anthropic import AsyncAnthropic
@@ -35,9 +38,12 @@ DEEPSEEK_MODEL = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat")
 CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-haiku-5-5")
 PAUSE_MINUTES = int(os.environ.get("PAUSE_MINUTES", "30"))  # молчать, если владелец сам ответил
 DEBOUNCE_SECONDS = float(os.environ.get("DEBOUNCE_SECONDS", "4"))  # ждать, пока клиент допишет
+LEAD_FOLLOWUP_HOURS = float(os.environ.get("LEAD_FOLLOWUP_HOURS", "30"))  # напомнить о себе, если клиент пропал
+PORTFOLIO_INFO = os.environ.get("PORTFOLIO_INFO", "")  # список "ниша — ссылка", без кода можно менять в Render
 PORT = int(os.environ.get("PORT", "8080"))
+TASHKENT = timezone(timedelta(hours=5))
 
-SYSTEM_PROMPT = """Ты отвечаешь клиентам в Telegram от имени владельца студии Avenue Digital.
+SYSTEM_PROMPT = """Ты отвечаешь клиентам в Telegram от имени владельца студии Avenue Digital (зовут Влад).
 Пиши как живой человек: коротко, дружелюбно, на языке клиента (русский или узбекский), можно 1–2 эмодзи.
 Не упоминай без повода, что ты ассистент. Если клиент прямо и всерьёз спросит, бот ли это,
 честно скажи, что это помощник владельца и что владелец сам подключится к диалогу.
@@ -49,10 +55,42 @@ SYSTEM_PROMPT = """Ты отвечаешь клиентам в Telegram от и�
 - Бот для заказов с Telegram Mini App — $500
 Чем больше функций, тем дороже.
 
-Задача: понять, что нужно клиенту (сфера бизнеса, что должен уметь сайт/бот, сроки),
-назвать ориентир по цене и предложить обсудить детали.
+Ничего не обещай сверх прайса и не выдумывай сроки.
 Если вопрос сложный, про скидки, договор или оплату — скажи, что уточнишь и ответишь чуть позже.
-Ничего не обещай сверх прайса и не выдумывай сроки."""
+
+У диалога два разных начала — определяй по истории переписки, какое сейчас:
+
+1) Клиент написал первым сам (нашёл вас органически, в истории нет вашего более раннего
+   сообщения). Если это просто приветствие без сути — не продавай с порога, сначала мягко
+   уточни, что его интересует: сайт или Telegram-бот. Дальше обычная задача: понять нужды
+   (сфера бизнеса, что должен уметь сайт/бот, сроки) и назвать ориентир по цене.
+
+2) Вы написали клиенту первым (это будет явно отмечено отдельной подсказкой перед историей —
+   своё исходное сообщение вы увидите в ней). Тогда клиент сейчас просто отвечает на ваш
+   холодный контакт. Сценарий:
+   - Сначала узнай, как к нему обращаться: «Как я могу к вам обращаться?»
+   - Когда он назовёт имя, поприветствуй по имени и сделай предложение (свободными словами,
+     не зачитывай дословно): вы заметили его проект, предлагаете услуги по сайтам и
+     Telegram-ботам; можно скинуть несколько похожих работ из портфолио, чтобы он сам оценил,
+     подходит ли формат; бесплатно покажете, как будет выглядеть его сайт — понравится,
+     обсудите стоимость.
+   - Если есть ссылки на примеры работ ниже и ниша клиента понятна — пришли 1–2 подходящих
+     по теме. Если ниши в списке нет или списка нет вовсе — не выдумывай ссылки, просто скажи,
+     что скоро пришлёшь несколько примеров.
+   - Если клиент насторожен («а вам зачем», «кто это», «это спам?») — спокойно, своими
+     словами объясни, кто такой Влад и чем занимается, без давления.
+   - Если клиент уже один-два раза ясно отказался от показа или явно не заинтересован —
+     не предлагай демо снова в этом же разговоре.
+   - Ближе к концу разговора, когда интерес уже есть, между делом спроси что-то вроде:
+     как у него сейчас с обработкой сообщений, бывает ли, что клиенты пишут, а ответить
+     сразу не успевает — это настоящая боль, к которой здесь же можно предложить решение.
+   - Как только клиент ясно соглашается на бесплатный показ сайта (подтверждает интерес) —
+     в самом конце своего ответа, отдельной строкой, выведи ровно: [LEAD]
+     Эта строка служебная, клиент её не увидит, не пиши её больше нигде и не объясняй её.
+"""
+
+if PORTFOLIO_INFO:
+    SYSTEM_PROMPT += "\n\nПримеры работ по нишам (ссылки на портфолио в Telegram-канале):\n" + PORTFOLIO_INFO
 
 bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
@@ -75,6 +113,9 @@ owners: dict[str, int] = {}                         # business_connection_id -> 
 history = defaultdict(lambda: deque(maxlen=20))     # chat_id -> последние реплики
 paused_until: dict[int, float] = {}                 # chat_id -> время, до которого бот молчит
 pending: dict[int, asyncio.Task] = {}               # chat_id -> отложенный ответ
+client_labels: dict[int, str] = {}                  # chat_id -> @username или имя клиента
+notified_leads: set[int] = set()                    # chat_id -> уже сообщили владельцу о лиде
+leads: dict[int, dict] = {}                         # chat_id -> {conn_id, at, sent} для напоминания
 
 
 async def owner_id(conn_id: str) -> int:
@@ -100,11 +141,22 @@ async def on_message(message: Message):
     text = message.text or message.caption
     me = await owner_id(message.business_connection_id)
 
-    # Владелец сам написал — запоминаем и даём ему вести диалог
-    if message.from_user and message.from_user.id == me:
+    is_owner = bool(message.from_user and message.from_user.id == me)
+
+    if message.from_user and not is_owner:
+        uname = message.from_user.username
+        client_labels[chat_id] = f"@{uname}" if uname else message.from_user.full_name
+
+    # Владелец сам написал.
+    # Если клиент уже что-то писал — владелец вмешался в разговор сам, бот должен отступить.
+    # Если клиент ещё молчал — это ваш холодный контакт, пауза не нужна: бот должен
+    # сам подхватить разговор, когда клиент ответит.
+    if is_owner:
+        client_already_wrote = any(m["role"] == "user" for m in history[chat_id])
         if text:
             history[chat_id].append({"role": "assistant", "content": text})
-        paused_until[chat_id] = time.time() + PAUSE_MINUTES * 60
+        if client_already_wrote:
+            paused_until[chat_id] = time.time() + PAUSE_MINUTES * 60
         cancel_pending(chat_id)
         return
 
@@ -112,12 +164,20 @@ async def on_message(message: Message):
         return  # голосовые/стикеры оставляем владельцу
 
     history[chat_id].append({"role": "user", "content": text})
+    leads.pop(chat_id, None)  # клиент сам написал — напоминание про демо больше не нужно
     if time.time() < paused_until.get(chat_id, 0):
         return
 
     # Клиент часто пишет несколькими сообщениями подряд — отвечаем один раз, когда он допишет
     cancel_pending(chat_id)
     pending[chat_id] = asyncio.create_task(reply_later(chat_id, message.business_connection_id))
+
+
+@dp.message(CommandStart())
+async def on_start(message: Message):
+    await message.answer(
+        "Бот подключен ✅ Сюда буду присылать уведомления о заинтересованных клиентах."
+    )
 
 
 def cancel_pending(chat_id: int):
@@ -140,13 +200,33 @@ async def reply_later(chat_id: int, conn_id: str):
 
 
 async def reply(chat_id: int, conn_id: str):
-    msgs = list(history[chat_id])
+    raw = list(history[chat_id])
+
+    # Если первая реплика в истории — ваша, значит диалог начали именно вы (холодный контакт),
+    # а не клиент. Для модели это важный контекст, но сама история для API должна начинаться
+    # с реплики клиента — поэтому выносим это отдельной строкой в системный промпт.
+    system_prompt = SYSTEM_PROMPT
+    if raw and raw[0]["role"] == "assistant":
+        system_prompt += (
+            "\n\nПодсказка к этому диалогу: первым написали именно вы, вот ваше сообщение "
+            f"клиенту: «{raw[0]['content']}». Значит, клиент сейчас отвечает на ваш контакт, "
+            "а не обращается к вам сам — используй сценарий 2."
+        )
+
+    msgs = list(raw)
     while msgs and msgs[0]["role"] != "user":   # API требует начинать с user
         msgs.pop(0)
     if not msgs or msgs[-1]["role"] != "user":
         return
 
-    answer = await ask_openai(msgs) if openai_client else await ask_claude(msgs)
+    if openai_client:
+        answer = await ask_openai(msgs, system_prompt)
+    else:
+        answer = await ask_claude(msgs, system_prompt)
+    if not answer:
+        return
+
+    answer, is_lead = extract_lead_marker(answer)
     if not answer:
         return
 
@@ -157,13 +237,37 @@ async def reply(chat_id: int, conn_id: str):
     await bot.send_message(chat_id, answer, business_connection_id=conn_id)
     history[chat_id].append({"role": "assistant", "content": answer})
 
+    if is_lead:
+        leads.setdefault(chat_id, {"conn_id": conn_id, "at": time.time(), "sent": False})
+        if chat_id not in notified_leads:
+            notified_leads.add(chat_id)
+            await notify_owner_lead(conn_id, chat_id)
 
-async def ask_openai(msgs) -> str | None:
+
+def extract_lead_marker(answer: str) -> tuple[str, bool]:
+    """Убирает служебную строку [LEAD] из ответа и говорит, была ли она."""
+    cleaned, count = re.subn(r"(?mi)^[ \t]*\[lead\][ \t]*\n?", "", answer)
+    return cleaned.strip(), count > 0
+
+
+async def notify_owner_lead(conn_id: str, chat_id: int) -> None:
+    me = await owner_id(conn_id)
+    label = client_labels.get(chat_id, f"клиент из чата {chat_id}")
+    try:
+        await bot.send_message(me, f"🟢 {label} — заинтересован(а), согласился(ась) на бесплатный показ сайта")
+    except Exception:
+        logging.exception(
+            "Не удалось отправить уведомление о лиде владельцу %s. "
+            "Owner должен написать боту /start в обычном чате, чтобы получать уведомления.", me,
+        )
+
+
+async def ask_openai(msgs, system_prompt: str) -> str | None:
     try:
         resp = await openai_client.chat.completions.create(
             model=openai_model,
             max_tokens=1024,
-            messages=[{"role": "system", "content": SYSTEM_PROMPT}, *merge(msgs)],
+            messages=[{"role": "system", "content": system_prompt}, *merge(msgs)],
         )
     except openai.APIConnectionError:
         logging.exception("Модель недоступна (сеть)")
@@ -180,13 +284,13 @@ async def ask_openai(msgs) -> str | None:
     return answer
 
 
-async def ask_claude(msgs) -> str | None:
+async def ask_claude(msgs, system_prompt: str) -> str | None:
     try:
         resp = await claude.messages.create(
             model=CLAUDE_MODEL,
             max_tokens=1024,                     # с запасом: размышления модели тоже входят в лимит
             output_config={"effort": "low"},     # короткая переписка — глубоко думать не нужно
-            system=SYSTEM_PROMPT,
+            system=system_prompt,
             messages=merge(msgs),
         )
     except anthropic.APIConnectionError:
@@ -218,7 +322,54 @@ def merge(msgs):
     return out
 
 
+def tashkent_greeting() -> str:
+    h = datetime.now(TASHKENT).hour
+    if 5 <= h < 12:
+        return "Доброе утро"
+    if 12 <= h < 18:
+        return "Добрый день"
+    if 18 <= h < 23:
+        return "Добрый вечер"
+    return "Доброй ночи"
+
+
+def sendable_hour_now() -> bool:
+    """Не беспокоим клиента посреди ночи по времени Узбекистана."""
+    return 9 <= datetime.now(TASHKENT).hour < 21
+
+
+async def check_leads_once():
+    """Если клиент согласился на демо и больше суток не писал — мягко напоминаем о себе."""
+    now = time.time()
+    for chat_id, lead in list(leads.items()):
+        if lead.get("sent"):
+            continue
+        if now - lead["at"] < LEAD_FOLLOWUP_HOURS * 3600:
+            continue
+        if now < paused_until.get(chat_id, 0):
+            continue  # владелец сам ведёт этот диалог
+        if not sendable_hour_now():
+            continue  # дождёмся дневного времени по Ташкенту
+        text = f"{tashkent_greeting()}! Не забыли про моё предложение? Если нет — буду рад сотрудничеству 🙂"
+        try:
+            await bot.send_message(chat_id, text, business_connection_id=lead["conn_id"])
+            history[chat_id].append({"role": "assistant", "content": text})
+        except Exception:
+            logging.exception("Не удалось отправить напоминание в чат %s", chat_id)
+        lead["sent"] = True  # в любом случае не пытаемся снова
+
+
+async def lead_followup_loop():
+    while True:
+        await asyncio.sleep(900)  # проверяем раз в 15 минут
+        try:
+            await check_leads_once()
+        except Exception:
+            logging.exception("Ошибка в проверке напоминаний о лидах")
+
+
 async def on_startup():
+    asyncio.create_task(lead_followup_loop())
     await bot.set_webhook(
         f"{BASE_URL}/webhook",
         secret_token=WEBHOOK_SECRET,

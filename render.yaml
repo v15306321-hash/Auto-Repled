@@ -17,6 +17,10 @@ services:
         sync: false
       - key: DEEPSEEK_MODEL
         value: deepseek-chat
+      - key: LEAD_FOLLOWUP_HOURS
+        value: "30"
+      - key: PORTFOLIO_INFO
+        value: ""
       - key: CLAUDE_MODEL
         value: claude-haiku-5-5
       - key: PAUSE_MINUTES
