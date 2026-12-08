@@ -96,17 +96,17 @@ bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
 # Gemini и DeepSeek говорят на формате OpenAI, поэтому используют один клиент
 if GEMINI_API_KEY:
-    openai_client = AsyncOpenAI(api_key=GEMINI_API_KEY,
+    openai_client = AsyncOpenAI(api_key=GEMINI_API_KEY, max_retries=5,
                                 base_url="https://generativelanguage.googleapis.com/v1beta/openai/")
     openai_model = GEMINI_MODEL
     logging.info("Нейросеть: Gemini (%s)", GEMINI_MODEL)
 elif DEEPSEEK_API_KEY:
-    openai_client = AsyncOpenAI(api_key=DEEPSEEK_API_KEY, base_url="https://api.deepseek.com")
+    openai_client = AsyncOpenAI(api_key=DEEPSEEK_API_KEY, max_retries=5, base_url="https://api.deepseek.com")
     openai_model = DEEPSEEK_MODEL
     logging.info("Нейросеть: DeepSeek (%s)", DEEPSEEK_MODEL)
 else:
     openai_client = None
-    claude = AsyncAnthropic(api_key=ANTHROPIC_API_KEY)
+    claude = AsyncAnthropic(api_key=ANTHROPIC_API_KEY, max_retries=5)
     logging.info("Нейросеть: Claude (%s)", CLAUDE_MODEL)
 
 owners: dict[str, int] = {}                         # business_connection_id -> id владельца
@@ -116,6 +116,7 @@ pending: dict[int, asyncio.Task] = {}               # chat_id -> отложен�
 client_labels: dict[int, str] = {}                  # chat_id -> @username или имя клиента
 notified_leads: set[int] = set()                    # chat_id -> уже сообщили владельцу о лиде
 leads: dict[int, dict] = {}                         # chat_id -> {conn_id, at, sent} для напоминания
+last_failure_notice: dict[int, float] = {}          # chat_id -> когда последний раз сообщали о сбое
 
 
 async def owner_id(conn_id: str) -> int:
@@ -191,7 +192,7 @@ async def reply_later(chat_id: int, conn_id: str):
         await asyncio.sleep(DEBOUNCE_SECONDS)
         await reply(chat_id, conn_id)
     except asyncio.CancelledError:
-        pass
+        logging.info("Отложенный ответ в чат %s отменён (пришло новое сообщение)", chat_id)
     except Exception:
         logging.exception("Не удалось ответить в чат %s", chat_id)
     finally:
@@ -224,6 +225,7 @@ async def reply(chat_id: int, conn_id: str):
     else:
         answer = await ask_claude(msgs, system_prompt)
     if not answer:
+        await notify_owner_failure(conn_id, chat_id)
         return
 
     answer, is_lead = extract_lead_marker(answer)
@@ -260,6 +262,24 @@ async def notify_owner_lead(conn_id: str, chat_id: int) -> None:
             "Не удалось отправить уведомление о лиде владельцу %s. "
             "Owner должен написать боту /start в обычном чате, чтобы получать уведомления.", me,
         )
+
+
+async def notify_owner_failure(conn_id: str, chat_id: int) -> None:
+    """Нейросеть не ответила (сбой API или отказ) — клиент остался без ответа, зовём владельца."""
+    now = time.time()
+    if now - last_failure_notice.get(chat_id, 0) < 600:  # не чаще раза в 10 минут на чат
+        return
+    last_failure_notice[chat_id] = now
+    me = await owner_id(conn_id)
+    label = client_labels.get(chat_id, f"клиент из чата {chat_id}")
+    try:
+        await bot.send_message(
+            me,
+            f"⚠️ Не смог ответить {label}: нейросеть сейчас недоступна или отказалась отвечать. "
+            "Загляните в чат сами.",
+        )
+    except Exception:
+        logging.exception("Не удалось отправить уведомление о сбое владельцу %s", me)
 
 
 async def ask_openai(msgs, system_prompt: str) -> str | None:
