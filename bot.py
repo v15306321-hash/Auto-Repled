@@ -208,7 +208,7 @@ def merge(msgs):
     return out
 
 
-async def on_startup(_: Bot):
+async def on_startup():
     await bot.set_webhook(
         f"{BASE_URL}/webhook",
         secret_token=WEBHOOK_SECRET,
