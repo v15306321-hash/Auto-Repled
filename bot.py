@@ -168,12 +168,15 @@ client_labels: dict[int, str] = {}                  # chat_id -> @username ил�
 notified_leads: set[int] = set()                    # chat_id -> уже сообщили владельцу о лиде
 leads: dict[int, dict] = {}                         # chat_id -> {conn_id, at, sent} для напоминания
 last_failure_notice: dict[int, float] = {}          # chat_id -> когда последний раз сообщали о сбое
+last_client_msg: dict[int, int] = {}                # chat_id -> id последнего сообщения клиента
+read_warned = False                                 # уже предупредили, что нет права «Читать сообщения»
 
 
 async def owner_id(conn_id: str) -> int:
     if conn_id not in owners:
         conn = await bot.get_business_connection(conn_id)
         owners[conn_id] = conn.user.id
+        log_rights(conn)
     return owners[conn_id]
 
 
@@ -181,6 +184,13 @@ async def owner_id(conn_id: str) -> int:
 async def on_connection(conn: BusinessConnection):
     owners[conn.id] = conn.user.id
     logging.info("Подключение %s: enabled=%s", conn.user.id, conn.is_enabled)
+    log_rights(conn)
+
+
+def log_rights(conn) -> None:
+    rights = getattr(conn, "rights", None)
+    can_read = bool(getattr(rights, "can_read_messages", False))
+    logging.info("Право «Читать сообщения»: %s", "есть" if can_read else "НЕТ — галочки «прочитано» ставиться не будут")
 
 
 @dp.business_message()
@@ -216,6 +226,7 @@ async def on_message(message: Message):
         return  # голосовые/стикеры оставляем владельцу
 
     history[chat_id].append({"role": "user", "content": text})
+    last_client_msg[chat_id] = message.message_id
     leads.pop(chat_id, None)  # клиент сам написал — напоминание про демо больше не нужно
     if time.time() < paused_until.get(chat_id, 0):
         return
@@ -302,6 +313,7 @@ async def reply(chat_id: int, conn_id: str):
     if time.time() < paused_until.get(chat_id, 0):
         return
 
+    await mark_read(conn_id, chat_id)
     await bot.send_message(chat_id, answer, business_connection_id=conn_id)
     history[chat_id].append({"role": "assistant", "content": answer})
 
@@ -315,6 +327,22 @@ async def reply(chat_id: int, conn_id: str):
 EMOJI_RE = re.compile(
     "[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D\U0001F1E6-\U0001F1FF]"
 )
+
+
+async def mark_read(conn_id: str, chat_id: int) -> None:
+    """Ставит клиенту «прочитано» (две галочки) перед ответом, как сделал бы живой человек.
+    Нужно право «Читать сообщения» у бота в Telegram Business → Чат-боты."""
+    global read_warned
+    msg_id = last_client_msg.get(chat_id)
+    if not msg_id:
+        return
+    try:
+        await bot.read_business_message(business_connection_id=conn_id, chat_id=chat_id, message_id=msg_id)
+    except Exception as e:  # без права на чтение просто отвечаем, как раньше
+        if not read_warned:
+            read_warned = True
+            logging.warning("Не удалось отметить сообщения прочитанными (%s). "
+                            "Проверьте право «Читать сообщения» у бота в Telegram Business", e)
 
 
 def strip_emoji(text: str) -> str:
