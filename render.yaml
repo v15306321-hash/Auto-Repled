@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: avenue-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    healthCheckPath: /
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: CLAUDE_MODEL
+        value: claude-haiku-5-5
+      - key: PAUSE_MINUTES
+        value: "30"
+      - key: DEBOUNCE_SECONDS
+        value: "4"
