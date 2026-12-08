@@ -1,6 +1,6 @@
 """
 Avenue Digital — бизнес-бот: отвечает клиентам в личке от имени владельца через нейросеть.
-Нейросеть: DeepSeek (если задан DEEPSEEK_API_KEY) или Claude (если задан ANTHROPIC_API_KEY).
+Нейросеть: Gemini (GEMINI_API_KEY), DeepSeek (DEEPSEEK_API_KEY) или Claude (ANTHROPIC_API_KEY), что задано первым.
 Стек: aiogram 3 + openai/anthropic SDK, вебхук (под Render Web Service).
 """
 import os
@@ -22,13 +22,15 @@ from openai import AsyncOpenAI
 logging.basicConfig(level=logging.INFO)
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY")
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
-if not (DEEPSEEK_API_KEY or ANTHROPIC_API_KEY):
-    raise SystemExit("Задайте DEEPSEEK_API_KEY или ANTHROPIC_API_KEY")
+if not (GEMINI_API_KEY or DEEPSEEK_API_KEY or ANTHROPIC_API_KEY):
+    raise SystemExit("Задайте GEMINI_API_KEY, DEEPSEEK_API_KEY или ANTHROPIC_API_KEY")
 BASE_URL = os.environ.get("BASE_URL") or os.environ["RENDER_EXTERNAL_URL"]  # Render задаёт сам
 # Telegram допускает в secret_token только A-Z a-z 0-9 _ - ; по умолчанию выводим его из токена
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET") or hashlib.sha256(BOT_TOKEN.encode()).hexdigest()
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 DEEPSEEK_MODEL = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat")
 CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-haiku-5-5")
 PAUSE_MINUTES = int(os.environ.get("PAUSE_MINUTES", "30"))  # молчать, если владелец сам ответил
@@ -54,10 +56,18 @@ SYSTEM_PROMPT = """Ты отвечаешь клиентам в Telegram от и�
 
 bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
-if DEEPSEEK_API_KEY:
-    deepseek = AsyncOpenAI(api_key=DEEPSEEK_API_KEY, base_url="https://api.deepseek.com")
+# Gemini и DeepSeek говорят на формате OpenAI, поэтому используют один клиент
+if GEMINI_API_KEY:
+    openai_client = AsyncOpenAI(api_key=GEMINI_API_KEY,
+                                base_url="https://generativelanguage.googleapis.com/v1beta/openai/")
+    openai_model = GEMINI_MODEL
+    logging.info("Нейросеть: Gemini (%s)", GEMINI_MODEL)
+elif DEEPSEEK_API_KEY:
+    openai_client = AsyncOpenAI(api_key=DEEPSEEK_API_KEY, base_url="https://api.deepseek.com")
+    openai_model = DEEPSEEK_MODEL
     logging.info("Нейросеть: DeepSeek (%s)", DEEPSEEK_MODEL)
 else:
+    openai_client = None
     claude = AsyncAnthropic(api_key=ANTHROPIC_API_KEY)
     logging.info("Нейросеть: Claude (%s)", CLAUDE_MODEL)
 
@@ -136,7 +146,7 @@ async def reply(chat_id: int, conn_id: str):
     if not msgs or msgs[-1]["role"] != "user":
         return
 
-    answer = await ask_deepseek(msgs) if DEEPSEEK_API_KEY else await ask_claude(msgs)
+    answer = await ask_openai(msgs) if openai_client else await ask_claude(msgs)
     if not answer:
         return
 
@@ -148,24 +158,24 @@ async def reply(chat_id: int, conn_id: str):
     history[chat_id].append({"role": "assistant", "content": answer})
 
 
-async def ask_deepseek(msgs) -> str | None:
+async def ask_openai(msgs) -> str | None:
     try:
-        resp = await deepseek.chat.completions.create(
-            model=DEEPSEEK_MODEL,
+        resp = await openai_client.chat.completions.create(
+            model=openai_model,
             max_tokens=1024,
             messages=[{"role": "system", "content": SYSTEM_PROMPT}, *merge(msgs)],
         )
     except openai.APIConnectionError:
-        logging.exception("DeepSeek API недоступен")
+        logging.exception("Модель недоступна (сеть)")
         return None
     except openai.APIStatusError as e:
-        logging.error("DeepSeek API error %s: %s", e.status_code, e.message)
+        logging.error("Ошибка API %s: %s", e.status_code, e.message)
         return None
 
     choice = resp.choices[0]
     answer = (choice.message.content or "").strip()
     if not answer or choice.finish_reason == "content_filter":
-        logging.warning("DeepSeek не дал ответа (finish_reason=%s)", choice.finish_reason)
+        logging.warning("Модель не дала ответа (finish_reason=%s)", choice.finish_reason)
         return None
     return answer
 
