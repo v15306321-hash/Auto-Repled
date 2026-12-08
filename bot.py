@@ -33,7 +33,14 @@ if not (GEMINI_API_KEY or DEEPSEEK_API_KEY or ANTHROPIC_API_KEY):
 BASE_URL = os.environ.get("BASE_URL") or os.environ["RENDER_EXTERNAL_URL"]  # Render задаёт сам
 # Telegram допускает в secret_token только A-Z a-z 0-9 _ - ; по умолчанию выводим его из токена
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET") or hashlib.sha256(BOT_TOKEN.encode()).hexdigest()
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+# Цепочка моделей Gemini: если первая перегружена, бот пробует следующую, и так по кругу
+GEMINI_MODELS = [m.strip() for m in os.environ.get(
+    "GEMINI_MODELS",
+    "gemini-3.8-flash,gemini-3.7-flash,gemini-3.6-flash,gemini-3.5-flash,gemini-3.5-flash-lite",
+).split(",") if m.strip()]
+if os.environ.get("GEMINI_MODEL"):  # старая настройка: одна модель — ставим её первой
+    GEMINI_MODELS = [os.environ["GEMINI_MODEL"]] + [m for m in GEMINI_MODELS if m != os.environ["GEMINI_MODEL"]]
+MODEL_WAIT_SECONDS = float(os.environ.get("MODEL_WAIT_SECONDS", "180"))  # сколько перебирать модели
 DEEPSEEK_MODEL = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat")
 CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-haiku-5-5")
 PAUSE_MINUTES = int(os.environ.get("PAUSE_MINUTES", "30"))  # молчать, если владелец сам ответил
@@ -137,13 +144,14 @@ bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
 # Gemini и DeepSeek говорят на формате OpenAI, поэтому используют один клиент
 if GEMINI_API_KEY:
-    openai_client = AsyncOpenAI(api_key=GEMINI_API_KEY, max_retries=5,
+    # Повторы внутри одной модели короткие: при перегрузке быстрее перейти к другой модели
+    openai_client = AsyncOpenAI(api_key=GEMINI_API_KEY, max_retries=1,
                                 base_url="https://generativelanguage.googleapis.com/v1beta/openai/")
-    openai_model = GEMINI_MODEL
-    logging.info("Нейросеть: Gemini (%s)", GEMINI_MODEL)
+    openai_models = list(GEMINI_MODELS)
+    logging.info("Нейросеть: Gemini (%s)", ", ".join(openai_models))
 elif DEEPSEEK_API_KEY:
-    openai_client = AsyncOpenAI(api_key=DEEPSEEK_API_KEY, max_retries=5, base_url="https://api.deepseek.com")
-    openai_model = DEEPSEEK_MODEL
+    openai_client = AsyncOpenAI(api_key=DEEPSEEK_API_KEY, max_retries=1, base_url="https://api.deepseek.com")
+    openai_models = [DEEPSEEK_MODEL]
     logging.info("Нейросеть: DeepSeek (%s)", DEEPSEEK_MODEL)
 else:
     openai_client = None
@@ -337,25 +345,66 @@ async def notify_owner_failure(conn_id: str, chat_id: int) -> None:
 
 
 async def ask_openai(msgs, system_prompt: str) -> str | None:
+    """Перебирает модели по кругу, пока какая-нибудь не ответит, но не дольше MODEL_WAIT_SECONDS."""
+    deadline = time.time() + MODEL_WAIT_SECONDS
+    while True:
+        for model in list(openai_models):
+            answer = await ask_openai_model(model, msgs, system_prompt)
+            if answer:
+                if model != openai_models[0]:
+                    logging.info("Ответила запасная модель %s", model)
+                return answer
+        if time.time() >= deadline:
+            logging.error("Ни одна модель не ответила за %.0f секунд", MODEL_WAIT_SECONDS)
+            return None
+        await asyncio.sleep(5)  # все перегружены — короткая пауза и новый круг
+
+
+async def ask_openai_model(model: str, msgs, system_prompt: str) -> str | None:
     try:
         resp = await openai_client.chat.completions.create(
-            model=openai_model,
+            model=model,
             max_tokens=1024,
             messages=[{"role": "system", "content": system_prompt}, *merge(msgs)],
         )
     except openai.APIConnectionError:
-        logging.exception("Модель недоступна (сеть)")
+        logging.warning("Модель %s недоступна (сеть)", model)
         return None
     except openai.APIStatusError as e:
-        logging.error("Ошибка API %s: %s | %s", e.status_code, e.message, getattr(e, "body", ""))
+        if e.status_code == 404 and len(openai_models) > 1 and model in openai_models:
+            openai_models.remove(model)  # такой модели нет — больше не пробуем
+            logging.error("Модели %s нет (404), убрал её из цепочки", model)
+        else:
+            logging.warning("Модель %s: ошибка %s: %s", model, e.status_code, e.message)
         return None
 
     choice = resp.choices[0]
     answer = (choice.message.content or "").strip()
     if not answer or choice.finish_reason == "content_filter":
-        logging.warning("Модель не дала ответа (finish_reason=%s)", choice.finish_reason)
+        logging.warning("Модель %s не дала ответа (finish_reason=%s)", model, choice.finish_reason)
         return None
     return answer
+
+
+async def check_models():
+    """При запуске спрашиваем у провайдера, какие модели есть, и убираем из цепочки несуществующие."""
+    try:
+        ids = set()
+        async for m in openai_client.models.list():
+            ids.add(m.id.removeprefix("models/"))
+    except Exception as e:
+        logging.warning("Не удалось получить список моделей: %s", e)
+        return
+    flash = sorted(i for i in ids if "flash" in i)
+    if flash:
+        logging.info("Доступные flash-модели: %s", ", ".join(flash))
+    available = [m for m in openai_models if m in ids]
+    missing = [m for m in openai_models if m not in ids]
+    if missing:
+        logging.warning("Этих моделей у провайдера нет: %s", ", ".join(missing))
+    if available:
+        openai_models[:] = available
+    logging.info("Цепочка моделей: %s", ", ".join(openai_models))
 
 
 async def ask_claude(msgs, system_prompt: str) -> str | None:
@@ -444,6 +493,11 @@ async def lead_followup_loop():
 
 async def on_startup():
     asyncio.create_task(lead_followup_loop())
+    if openai_client:
+        try:
+            await asyncio.wait_for(check_models(), timeout=20)
+        except asyncio.TimeoutError:
+            logging.warning("Проверка списка моделей не уложилась в 20 секунд, пропускаю")
     await bot.set_webhook(
         f"{BASE_URL}/webhook",
         secret_token=WEBHOOK_SECRET,
