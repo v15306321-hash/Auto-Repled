@@ -1,6 +1,7 @@
 """
-Avenue Digital — бизнес-бот: отвечает клиентам в личке от имени владельца через Claude API.
-Стек: aiogram 3 + anthropic, вебхук (под Render Web Service).
+Avenue Digital — бизнес-бот: отвечает клиентам в личке от имени владельца через нейросеть.
+Нейросеть: DeepSeek (если задан DEEPSEEK_API_KEY) или Claude (если задан ANTHROPIC_API_KEY).
+Стек: aiogram 3 + openai/anthropic SDK, вебхук (под Render Web Service).
 """
 import os
 import time
@@ -10,20 +11,26 @@ import logging
 from collections import defaultdict, deque
 
 import anthropic
+import openai
 from aiohttp import web
 from aiogram import Bot, Dispatcher
 from aiogram.types import Message, BusinessConnection
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from anthropic import AsyncAnthropic
+from openai import AsyncOpenAI
 
 logging.basicConfig(level=logging.INFO)
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-ANTHROPIC_API_KEY = os.environ["ANTHROPIC_API_KEY"]
+DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY")
+ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
+if not (DEEPSEEK_API_KEY or ANTHROPIC_API_KEY):
+    raise SystemExit("Задайте DEEPSEEK_API_KEY или ANTHROPIC_API_KEY")
 BASE_URL = os.environ.get("BASE_URL") or os.environ["RENDER_EXTERNAL_URL"]  # Render задаёт сам
 # Telegram допускает в secret_token только A-Z a-z 0-9 _ - ; по умолчанию выводим его из токена
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET") or hashlib.sha256(BOT_TOKEN.encode()).hexdigest()
-MODEL = os.environ.get("CLAUDE_MODEL", "claude-haiku-5-5")
+DEEPSEEK_MODEL = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat")
+CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-haiku-5-5")
 PAUSE_MINUTES = int(os.environ.get("PAUSE_MINUTES", "30"))  # молчать, если владелец сам ответил
 DEBOUNCE_SECONDS = float(os.environ.get("DEBOUNCE_SECONDS", "4"))  # ждать, пока клиент допишет
 PORT = int(os.environ.get("PORT", "8080"))
@@ -47,7 +54,12 @@ SYSTEM_PROMPT = """Ты отвечаешь клиентам в Telegram от и�
 
 bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
-claude = AsyncAnthropic(api_key=ANTHROPIC_API_KEY)
+if DEEPSEEK_API_KEY:
+    deepseek = AsyncOpenAI(api_key=DEEPSEEK_API_KEY, base_url="https://api.deepseek.com")
+    logging.info("Нейросеть: DeepSeek (%s)", DEEPSEEK_MODEL)
+else:
+    claude = AsyncAnthropic(api_key=ANTHROPIC_API_KEY)
+    logging.info("Нейросеть: Claude (%s)", CLAUDE_MODEL)
 
 owners: dict[str, int] = {}                         # business_connection_id -> id владельца
 history = defaultdict(lambda: deque(maxlen=20))     # chat_id -> последние реплики
@@ -124,29 +136,8 @@ async def reply(chat_id: int, conn_id: str):
     if not msgs or msgs[-1]["role"] != "user":
         return
 
-    try:
-        resp = await claude.messages.create(
-            model=MODEL,
-            max_tokens=1024,                     # с запасом: размышления модели тоже входят в лимит
-            output_config={"effort": "low"},     # короткая переписка — глубоко думать не нужно
-            system=SYSTEM_PROMPT,
-            messages=merge(msgs),
-        )
-    except anthropic.APIConnectionError:
-        logging.exception("Claude API недоступен")
-        return
-    except anthropic.APIStatusError as e:
-        logging.error("Claude API error %s: %s", e.status_code, e.message)
-        return
-
-    if resp.stop_reason == "refusal":
-        logging.warning("Модель отказалась отвечать в чате %s — оставляем владельцу", chat_id)
-        return
-
-    # Ответ может начинаться с блока размышлений — берём только текст
-    answer = "".join(b.text for b in resp.content if b.type == "text").strip()
+    answer = await ask_deepseek(msgs) if DEEPSEEK_API_KEY else await ask_claude(msgs)
     if not answer:
-        logging.warning("Пустой ответ модели (stop_reason=%s)", resp.stop_reason)
         return
 
     # Пока модель думала, владелец мог сам ответить
@@ -155,6 +146,55 @@ async def reply(chat_id: int, conn_id: str):
 
     await bot.send_message(chat_id, answer, business_connection_id=conn_id)
     history[chat_id].append({"role": "assistant", "content": answer})
+
+
+async def ask_deepseek(msgs) -> str | None:
+    try:
+        resp = await deepseek.chat.completions.create(
+            model=DEEPSEEK_MODEL,
+            max_tokens=1024,
+            messages=[{"role": "system", "content": SYSTEM_PROMPT}, *merge(msgs)],
+        )
+    except openai.APIConnectionError:
+        logging.exception("DeepSeek API недоступен")
+        return None
+    except openai.APIStatusError as e:
+        logging.error("DeepSeek API error %s: %s", e.status_code, e.message)
+        return None
+
+    choice = resp.choices[0]
+    answer = (choice.message.content or "").strip()
+    if not answer or choice.finish_reason == "content_filter":
+        logging.warning("DeepSeek не дал ответа (finish_reason=%s)", choice.finish_reason)
+        return None
+    return answer
+
+
+async def ask_claude(msgs) -> str | None:
+    try:
+        resp = await claude.messages.create(
+            model=CLAUDE_MODEL,
+            max_tokens=1024,                     # с запасом: размышления модели тоже входят в лимит
+            output_config={"effort": "low"},     # короткая переписка — глубоко думать не нужно
+            system=SYSTEM_PROMPT,
+            messages=merge(msgs),
+        )
+    except anthropic.APIConnectionError:
+        logging.exception("Claude API недоступен")
+        return None
+    except anthropic.APIStatusError as e:
+        logging.error("Claude API error %s: %s", e.status_code, e.message)
+        return None
+
+    if resp.stop_reason == "refusal":
+        logging.warning("Claude отказался отвечать — оставляем владельцу")
+        return None
+    # Ответ может начинаться с блока размышлений — берём только текст
+    answer = "".join(b.text for b in resp.content if b.type == "text").strip()
+    if not answer:
+        logging.warning("Пустой ответ Claude (stop_reason=%s)", resp.stop_reason)
+        return None
+    return answer
 
 
 def merge(msgs):

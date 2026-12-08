@@ -1,6 +1,6 @@
 # Avenue Digital — автоответчик в Telegram
 
-Бот отвечает клиентам в личных сообщениях **от имени владельца** через Telegram Business и Claude API.
+Бот отвечает клиентам в личных сообщениях **от имени владельца** через Telegram Business и нейросеть: DeepSeek или Claude.
 Если владелец сам пишет в чат, бот замолкает в этом чате на `PAUSE_MINUTES` минут.
 
 ## Как это работает
@@ -14,7 +14,8 @@
 2. **Render**: New → Blueprint → выберите этот репозиторий (настройки возьмутся из `render.yaml`).
    Укажите переменные:
    - `BOT_TOKEN`: токен от BotFather
-   - `ANTHROPIC_API_KEY`: ключ с console.anthropic.com
+   - `DEEPSEEK_API_KEY`: ключ с platform.deepseek.com
+     (или `ANTHROPIC_API_KEY` с console.anthropic.com, если хотите Claude)
 3. **Telegram** (нужен Premium): `Настройки → Telegram для бизнеса → Чат-боты` → введите @username бота
    и разрешите ему отвечать на сообщения.
 
@@ -24,10 +25,12 @@
 | Переменная | По умолчанию | Что делает |
 |---|---|---|
 | `BOT_TOKEN` | — | токен бота |
-| `ANTHROPIC_API_KEY` | — | ключ Claude API |
+| `DEEPSEEK_API_KEY` | — | ключ DeepSeek; если задан, бот отвечает через DeepSeek |
+| `ANTHROPIC_API_KEY` | — | ключ Claude; используется, если нет ключа DeepSeek |
+| `DEEPSEEK_MODEL` | `deepseek-chat` | модель DeepSeek |
 | `BASE_URL` | `RENDER_EXTERNAL_URL` | публичный адрес сервиса |
 | `WEBHOOK_SECRET` | выводится из токена | секрет вебхука (`A-Z a-z 0-9 _ -`) |
-| `CLAUDE_MODEL` | `claude-haiku-5-5` | модель |
+| `CLAUDE_MODEL` | `claude-haiku-5-5` | модель Claude |
 | `PAUSE_MINUTES` | `30` | сколько молчать после ответа владельца |
 | `DEBOUNCE_SECONDS` | `4` | сколько ждать, пока клиент допишет |
 

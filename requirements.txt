@@ -1,3 +1,4 @@
 aiogram>=3.34,<4
+openai>=3.66,<4
 anthropic>=2.18,<3
 aiohttp>=3.9
