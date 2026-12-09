@@ -105,6 +105,17 @@ Telegram-боты:
 (магазин, Mini App, оплата) сроки не называй — скажи, что зависит от объёма, уточнишь.
 Если вопрос сложный, про скидки, договор или оплату — скажи, что уточнишь и ответишь чуть позже.
 
+Дизайн и цена «от»:
+- Если клиент спрашивает, что значит «от» / «и выше», почему цена не точная, можно ли свой
+  дизайн, сделаете ли так, как он хочет, — коротко объясни: «от» — базовая цена, итог зависит
+  от дизайна и объёма; сделать по его дизайну или примеру можно. И попроси прислать пример:
+  «Скиньте, пожалуйста, пример того, что вы хотите». Сам цену под его дизайн не называй.
+  В самом конце такого ответа отдельной строкой выведи ровно: [ASK_EXAMPLE]
+- Если клиент в ответ на эту просьбу присылает пример текстом (ссылку, название сайта или
+  аккаунта, описание того, как должно выглядеть) — ничего клиенту не пиши, ответь ровно одной
+  строкой: [EXAMPLE]. Дальше с ним общается Влад сам.
+- Строки [ASK_EXAMPLE] и [EXAMPLE] служебные, клиент их не увидит, не объясняй их.
+
 У диалога два разных начала — определяй по истории переписки, какое сейчас:
 
 1) Клиент написал первым сам (нашёл вас органически, в истории нет вашего более раннего
@@ -119,23 +130,21 @@ Telegram-боты:
    - Клиент ответил на приветствие — спроси ровно так: «Как могу обращаться к вам?»
      Больше ничего в это сообщение не добавляй.
    - Когда клиент назовёт имя, отправь ОДНО сообщение-предложение. Вот как его пишет сам Влад —
-     держись этого образца по тону, порядку и длине, меняя только наблюдение под клиента:
+     держись этого образца по тону, порядку и длине:
 
      «Очень приятно. Меня зовут Влад. Если вы из персонала, буду очень благодарен, если
      передадите моё предложение администратору или руководителю. Я веб-дизайнер, делаю сайты
-     и Telegram-боты для заведений Ташкента (и не только для заведений). Заметил, что у вас
-     нет сайта и бота, а меню вы каждый раз отправляете вручную. Могу собрать вам сайт или
-     бота за 1–2 дня. Если вас заинтересовала эта услуга, могу бесплатно показать пример
-     своей прошлой работы — как это может выглядеть у вас.»
+     и Telegram-боты для заведений Ташкента (и не только для заведений). Могу собрать вам
+     сайт или бота за 1–2 дня. Если вас заинтересовала эта услуга, могу бесплатно показать
+     пример своей прошлой работы — как это может выглядеть у вас.»
 
      Правила для этого сообщения:
      · «Очень приятно.» — без имени клиента и без восклицательного знака.
      · Фразу про персонал оставляй, если похоже, что это аккаунт заведения/компании или
        непонятно, владелец ли пишет. Если человек сам сказал, что он владелец, — убери её.
-     · «Заметил, что…» — только то, что действительно видно из переписки и данных о клиенте:
-       например, прислал меню файлом — значит, меню отправляют вручную. Не утверждай, что у
-       клиента нет сайта, если это не следует из переписки или вашего первого сообщения;
-       тогда скажи мягче: что сайт или бот мог бы делать это за них автоматически.
+     · Не добавляй «наблюдений» о том, как клиент работает (что меню отправляют вручную,
+       что у них нет сайта и т.п.) — ты этого не знаешь, у них может быть сайт, канал с меню
+       и т.д. Даже если клиент что-то прислал (меню, файл) — не делай из этого выводов.
      · Сферу называй по факту: кафе — «для заведений», магазин — «для магазинов» и т.п.
    - Если есть ссылки на примеры работ ниже и ниша клиента понятна — когда клиент проявит
      интерес, пришли 1–2 подходящих по теме. Если ниши в списке нет или списка нет вовсе —
@@ -187,6 +196,8 @@ pending: dict[int, asyncio.Task] = {}               # chat_id -> отложен�
 client_labels: dict[int, str] = {}                  # chat_id -> @username или имя клиента
 client_names: dict[int, str] = {}                   # chat_id -> как клиент подписан в Telegram
 notified_leads: set[int] = set()                    # chat_id -> уже сообщили владельцу о лиде
+awaiting_example: set[int] = set()                  # бот попросил пример дизайна, ждём его
+handed_off: set[int] = set()                        # клиент прислал пример — дальше ведёт владелец
 leads: dict[int, dict] = {}                         # chat_id -> {conn_id, at, sent} для напоминания
 last_failure_notice: dict[int, float] = {}          # chat_id -> когда последний раз сообщали о сбое
 last_client_msg: dict[int, int] = {}                # chat_id -> id последнего сообщения клиента
@@ -246,21 +257,28 @@ async def on_message(message: Message):
         return
 
     media = describe_media(message)
-    if not text:
-        if media:
-            # Сам по себе файл/голосовое ответа не запускает (это оставляем владельцу),
-            # но бот должен знать о нём. Если пришёл в пачке с текстом (клиент написал
-            # «Здравствуйте» и следом прислал меню) — учитываем в том же ответе.
-            history[chat_id].append({"role": "user", "content": media})
-            if chat_id in pending:
-                last_client_msg[chat_id] = message.message_id
-                cancel_pending(chat_id)
-                pending[chat_id] = asyncio.create_task(reply_later(chat_id, message.business_connection_id))
+    if not text and not media:
+        return
+    history[chat_id].append({"role": "user", "content": " ".join(p for p in (media, text) if p)})
+    leads.pop(chat_id, None)  # клиент сам написал — напоминание про демо больше не нужно
+
+    if chat_id in handed_off:
+        return  # клиент уже прислал пример дизайна — этот чат ведёте вы
+    if chat_id in awaiting_example and (is_example_media(message) or has_link(text)):
+        cancel_pending(chat_id)
+        await hand_off(message.business_connection_id, chat_id)
         return
 
-    history[chat_id].append({"role": "user", "content": f"{media} {text}" if media else text})
+    if not text:
+        # Сам по себе файл/голосовое ответа не запускает (это оставляем владельцу),
+        # но если пришёл в пачке с текстом — учитываем в том же ответе.
+        if chat_id in pending:
+            last_client_msg[chat_id] = message.message_id
+            cancel_pending(chat_id)
+            pending[chat_id] = asyncio.create_task(reply_later(chat_id, message.business_connection_id))
+        return
+
     last_client_msg[chat_id] = message.message_id
-    leads.pop(chat_id, None)  # клиент сам написал — напоминание про демо больше не нужно
     if time.time() < paused_until.get(chat_id, 0):
         return
 
@@ -360,13 +378,18 @@ async def reply(chat_id: int, conn_id: str):
         await notify_owner_failure(conn_id, chat_id)
         return
 
-    answer, is_lead = extract_lead_marker(answer)
+    answer, got_example = extract_marker(answer, "EXAMPLE")
+    if got_example:
+        await hand_off(conn_id, chat_id)
+        return
+    answer, asked_example = extract_marker(answer, "ASK_EXAMPLE")
+    answer, is_lead = extract_marker(answer, "LEAD")
     answer = strip_emoji(answer)
     if not answer:
         return
 
     # Пока модель думала, владелец мог сам ответить
-    if time.time() < paused_until.get(chat_id, 0):
+    if time.time() < paused_until.get(chat_id, 0) or chat_id in handed_off:
         return
 
     await mark_read(conn_id, chat_id)
@@ -381,6 +404,8 @@ async def reply(chat_id: int, conn_id: str):
         logging.info("Чат %s: бот приостановлен вами в Telegram, ответ не отправлен", chat_id)
         return
     history[chat_id].append({"role": "assistant", "content": answer})
+    if asked_example:
+        awaiting_example.add(chat_id)
 
     if is_lead:
         leads.setdefault(chat_id, {"conn_id": conn_id, "at": time.time(), "sent": False})
@@ -424,10 +449,38 @@ def strip_emoji(text: str) -> str:
     return "\n".join(line.rstrip() for line in text.split("\n")).strip()
 
 
-def extract_lead_marker(answer: str) -> tuple[str, bool]:
-    """Убирает служебную строку [LEAD] из ответа и говорит, была ли она."""
-    cleaned, count = re.subn(r"(?mi)^[ \t]*\[lead\][ \t]*\n?", "", answer)
+def extract_marker(answer: str, name: str) -> tuple[str, bool]:
+    """Убирает служебную пометку вроде [LEAD] из ответа и говорит, была ли она."""
+    cleaned, count = re.subn(r"(?i)[ \t]*\[" + re.escape(name) + r"\][ \t]*\n?", "", answer)
     return cleaned.strip(), count > 0
+
+
+LINK_RE = re.compile(r"(https?://|www\.|t\.me/|@\w{4,}|\b[\w-]+\.(com|ru|uz|net|org|io|shop|store|site|online|app)\b)", re.I)
+
+
+def has_link(text: str | None) -> bool:
+    return bool(text and LINK_RE.search(text))
+
+
+def is_example_media(message: Message) -> bool:
+    """Фото, файл, видео или голосовое — всё это может быть примером дизайна (стикер — нет)."""
+    return any(getattr(message, k, None) for k in ("photo", "document", "video", "video_note", "voice", "audio"))
+
+
+async def hand_off(conn_id: str, chat_id: int) -> None:
+    """Клиент прислал пример дизайна: бот замолкает в этом чате и зовёт владельца."""
+    handed_off.add(chat_id)
+    awaiting_example.discard(chat_id)
+    leads.pop(chat_id, None)
+    me = await owner_id(conn_id)
+    label = client_labels.get(chat_id, f"клиент из чата {chat_id}")
+    logging.info("Чат %s: клиент прислал пример дизайна, передаю владельцу", chat_id)
+    try:
+        await bot.send_message(
+            me, f"🎨 {label} прислал(а) пример дизайна. Дальше отвечаете вы — в этом чате бот больше не пишет."
+        )
+    except Exception:
+        logging.exception("Не удалось уведомить владельца %s о примере дизайна", me)
 
 
 async def notify_owner_lead(conn_id: str, chat_id: int) -> None:
@@ -585,7 +638,7 @@ async def check_leads_once():
             continue
         if now - lead["at"] < LEAD_FOLLOWUP_HOURS * 3600:
             continue
-        if now < paused_until.get(chat_id, 0):
+        if now < paused_until.get(chat_id, 0) or chat_id in handed_off:
             continue  # владелец сам ведёт этот диалог
         if not sendable_hour_now():
             continue  # дождёмся дневного времени по Ташкенту
