@@ -370,7 +370,16 @@ async def reply(chat_id: int, conn_id: str):
         return
 
     await mark_read(conn_id, chat_id)
-    await bot.send_message(chat_id, answer, business_connection_id=conn_id)
+    try:
+        await bot.send_message(chat_id, answer, business_connection_id=conn_id)
+    except Exception as e:
+        if not bot_paused_error(e):
+            raise
+        # Вы нажали «Приостановить» на панели бота в этом чате — Telegram не даёт боту писать.
+        # Молчим здесь PAUSE_MINUTES, чтобы не тратить запросы к нейросети впустую.
+        paused_until[chat_id] = time.time() + PAUSE_MINUTES * 60
+        logging.info("Чат %s: бот приостановлен вами в Telegram, ответ не отправлен", chat_id)
+        return
     history[chat_id].append({"role": "assistant", "content": answer})
 
     if is_lead:
@@ -385,6 +394,11 @@ EMOJI_RE = re.compile(
 )
 
 
+def bot_paused_error(e: Exception) -> bool:
+    """Telegram отвечает так, когда бот приостановлен в конкретном чате (кнопка на панели бота)."""
+    return "BUSINESS_PEER_INVALID" in str(e)
+
+
 async def mark_read(conn_id: str, chat_id: int) -> None:
     """Ставит клиенту «прочитано» (две галочки) перед ответом, как сделал бы живой человек.
     Нужно право «Читать сообщения» у бота в Telegram Business → Чат-боты."""
@@ -395,6 +409,8 @@ async def mark_read(conn_id: str, chat_id: int) -> None:
     try:
         await bot.read_business_message(business_connection_id=conn_id, chat_id=chat_id, message_id=msg_id)
     except Exception as e:  # без права на чтение просто отвечаем, как раньше
+        if bot_paused_error(e):
+            return  # бот приостановлен в этом чате — разберётся send_message
         if not read_warned:
             read_warned = True
             logging.warning("Не удалось отметить сообщения прочитанными (%s). "
