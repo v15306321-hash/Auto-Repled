@@ -253,17 +253,22 @@ async def on_message(message: Message):
             history[chat_id].append({"role": "assistant", "content": text})
         if client_already_wrote:
             paused_until[chat_id] = time.time() + PAUSE_MINUTES * 60
+            logging.info("Чат %s (%s): написали вы — бот молчит %d мин", chat_id, label(chat_id), PAUSE_MINUTES)
+        else:
+            logging.info("Чат %s: вы написали первым (холодный контакт)", chat_id)
         cancel_pending(chat_id)
         return
 
     media = describe_media(message)
     if not text and not media:
+        logging.info("Чат %s (%s): сообщение без текста и вложений — пропускаю", chat_id, label(chat_id))
         return
     history[chat_id].append({"role": "user", "content": " ".join(p for p in (media, text) if p)})
     leads.pop(chat_id, None)  # клиент сам написал — напоминание про демо больше не нужно
 
     if chat_id in handed_off:
-        return  # клиент уже прислал пример дизайна — этот чат ведёте вы
+        logging.info("Чат %s (%s): передан вам после примера дизайна — бот молчит", chat_id, label(chat_id))
+        return
     if chat_id in awaiting_example and (is_example_media(message) or has_link(text)):
         cancel_pending(chat_id)
         await hand_off(message.business_connection_id, chat_id)
@@ -276,15 +281,25 @@ async def on_message(message: Message):
             last_client_msg[chat_id] = message.message_id
             cancel_pending(chat_id)
             pending[chat_id] = asyncio.create_task(reply_later(chat_id, message.business_connection_id))
+        else:
+            logging.info("Чат %s (%s): только вложение без текста — оставляю вам", chat_id, label(chat_id))
         return
 
     last_client_msg[chat_id] = message.message_id
     if time.time() < paused_until.get(chat_id, 0):
+        left = (paused_until[chat_id] - time.time()) / 60
+        logging.info("Чат %s (%s): вы недавно писали сами — бот молчит ещё %.0f мин", chat_id, label(chat_id), left)
         return
+
+    logging.info("Чат %s (%s): сообщение клиента — готовлю ответ", chat_id, label(chat_id))
 
     # Клиент часто пишет несколькими сообщениями подряд — отвечаем один раз, когда он допишет
     cancel_pending(chat_id)
     pending[chat_id] = asyncio.create_task(reply_later(chat_id, message.business_connection_id))
+
+
+def label(chat_id: int) -> str:
+    return client_labels.get(chat_id, "?")
 
 
 def describe_media(message: Message) -> str | None:
@@ -354,6 +369,7 @@ async def reply(chat_id: int, conn_id: str):
     while msgs and msgs[0]["role"] != "user":   # API требует начинать с user
         msgs.pop(0)
     if not msgs or msgs[-1]["role"] != "user":
+        logging.info("Чат %s: последней репликой не клиент — отвечать не нужно", chat_id)
         return
 
     # Обход: перебор всех моделей до MODEL_WAIT_SECONDS. Если никто не ответил — пауза
@@ -386,10 +402,12 @@ async def reply(chat_id: int, conn_id: str):
     answer, is_lead = extract_marker(answer, "LEAD")
     answer = strip_emoji(answer)
     if not answer:
+        logging.warning("Чат %s (%s): нейросеть вернула пустой ответ", chat_id, label(chat_id))
         return
 
     # Пока модель думала, владелец мог сам ответить
     if time.time() < paused_until.get(chat_id, 0) or chat_id in handed_off:
+        logging.info("Чат %s (%s): пока нейросеть думала, вы ответили сами — ответ не отправлен", chat_id, label(chat_id))
         return
 
     await mark_read(conn_id, chat_id)
@@ -404,6 +422,7 @@ async def reply(chat_id: int, conn_id: str):
         logging.info("Чат %s: бот приостановлен вами в Telegram, ответ не отправлен", chat_id)
         return
     history[chat_id].append({"role": "assistant", "content": answer})
+    logging.info("Чат %s (%s): ответ отправлен", chat_id, label(chat_id))
     if asked_example:
         awaiting_example.add(chat_id)
 
