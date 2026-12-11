@@ -108,13 +108,13 @@ async def read_messages(client, peer, limit: int) -> list:
     raise RuntimeError("слишком много FloodWait подряд")
 
 
-def make_client() -> TelegramClient:
+def make_client(session: str = "leadfinder") -> TelegramClient:
     load_env()
     api_id, api_hash = os.environ.get("TG_API_ID"), os.environ.get("TG_API_HASH")
     if not api_id or not api_hash:
         sys.exit("Заполните TG_API_ID и TG_API_HASH в файле leadfinder/.env (см. README).")
     DATA.mkdir(parents=True, exist_ok=True)
-    return TelegramClient(str(DATA / "leadfinder"), int(api_id), api_hash, flood_sleep_threshold=90)
+    return TelegramClient(str(DATA / session), int(api_id), api_hash, flood_sleep_threshold=90)
 
 
 def load_env() -> None:

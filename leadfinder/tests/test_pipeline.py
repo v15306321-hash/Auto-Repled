@@ -221,7 +221,11 @@ class ReadOnlyTests(unittest.TestCase):
         base = Path(__file__).resolve().parent.parent
         for f in base.glob("*.py"):
             src = f.read_text(encoding="utf-8")
+            # Писать умеет только outreach.py, и только простым send_message (приветствие).
+            allowed = {"send_message"} if f.name == "outreach.py" else set()
             for token in forbidden:
+                if token in allowed:
+                    continue
                 self.assertNotIn(token, src, f"{f.name} содержит {token}")
 
 
