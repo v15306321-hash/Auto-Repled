@@ -11,6 +11,9 @@ import config
 
 UTC = timezone.utc
 
+# Точка с запятой: так русский Excel сразу раскладывает таблицу по колонкам (Google Таблицы определяют сами).
+CSV_DELIMITER = ";"
+
 CHANNEL_COLUMNS = [
     ("tier", "Тир"),
     ("clean", "Без сайта и бота"),
@@ -55,7 +58,7 @@ def _cell(value):
     if isinstance(value, bool):
         return "да" if value else "нет"
     if isinstance(value, (list, tuple)):
-        return "; ".join(str(v) for v in value)
+        return ", ".join(str(v) for v in value)
     if value is None:
         return ""
     return value
@@ -64,7 +67,7 @@ def _cell(value):
 def write_csv(path: Path, rows: list[dict], columns: list[tuple[str, str]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8-sig") as f:   # utf-8-sig: Excel открывает без кракозябр
-        w = csv.writer(f)
+        w = csv.writer(f, delimiter=CSV_DELIMITER)
         w.writerow([title for _, title in columns])
         for r in rows:
             w.writerow([_cell(r.get(key)) for key, _ in columns])

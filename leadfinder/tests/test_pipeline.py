@@ -147,7 +147,7 @@ class PipelineTests(unittest.TestCase):
                             cities=["tashkent", "samarkand"], now=NOW)
         self.assertIn("Каналов проанализировано", text)
         with (out / "leads_top.csv").open(encoding="utf-8-sig") as f:
-            top = list(csv.DictReader(f))
+            top = list(csv.DictReader(f, delimiter=report.CSV_DELIMITER))
         handles = [r["Канал"] for r in top]
         self.assertIn("@plovhouse", handles)
         self.assertIn("@samarkandplov", handles)
@@ -158,12 +158,12 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(plov["Телефоны"], "+998901234567")
         self.assertEqual(plov["Город"], "tashkent")
         with (out / "leads_all_live.csv").open(encoding="utf-8-sig") as f:
-            live = [r["Канал"] for r in csv.DictReader(f)]
+            live = [r["Канал"] for r in csv.DictReader(f, delimiter=report.CSV_DELIMITER)]
         self.assertIn("@sitecafe", live)     # живой, но с сайтом: в общем списке есть
         self.assertIn("@botcafe", live)
         self.assertNotIn("@deadcafe", live)
         with (out / "leads_accounts.csv").open(encoding="utf-8-sig") as f:
-            acc = list(csv.DictReader(f))
+            acc = list(csv.DictReader(f, delimiter=report.CSV_DELIMITER))
         self.assertEqual([r["Аккаунт"] for r in acc], ["@cafe_tashkent_info"])
 
     def test_resume_does_not_repeat_queries(self):
