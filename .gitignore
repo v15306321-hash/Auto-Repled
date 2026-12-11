@@ -3,3 +3,9 @@ __pycache__/
 .venv/
 venv/
 .env
+
+# leadfinder: сессия Telegram, ключи и результаты поиска не должны попадать в репозиторий
+leadfinder/data/
+leadfinder/out/
+*.session
+*.session-journal
