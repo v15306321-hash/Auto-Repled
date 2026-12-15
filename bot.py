@@ -5,6 +5,8 @@ Avenue Digital — бизнес-бот: отвечает клиентам в л�
 """
 import os
 import re
+import io
+import json
 import time
 import hashlib
 import asyncio
@@ -16,8 +18,8 @@ import anthropic
 import openai
 from aiohttp import web
 from aiogram import Bot, Dispatcher
-from aiogram.filters import CommandStart
-from aiogram.types import Message, BusinessConnection
+from aiogram.filters import Command, CommandStart
+from aiogram.types import BufferedInputFile, Message, BusinessConnection
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from anthropic import AsyncAnthropic
 from openai import AsyncOpenAI
@@ -48,7 +50,15 @@ CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-haiku-5-5")
 PAUSE_MINUTES = int(os.environ.get("PAUSE_MINUTES", "30"))  # молчать, если владелец сам ответил
 DEBOUNCE_SECONDS = float(os.environ.get("DEBOUNCE_SECONDS", "4"))  # ждать, пока клиент допишет
 LEAD_FOLLOWUP_HOURS = float(os.environ.get("LEAD_FOLLOWUP_HOURS", "30"))  # напомнить о себе, если клиент пропал
-PORTFOLIO_INFO = os.environ.get("PORTFOLIO_INFO", "")  # список "ниша — ссылка", без кода можно менять в Render
+ADMIN_ID = int(os.environ.get("ADMIN_ID") or 0)     # ваш id: сюда вопросы клиентов и память (напишите боту /start)
+MAX_TOKENS = 4096                                   # с запасом: размышления модели тоже входят в лимит
+CHANNEL = "https://t.me/AvenueDigital"
+# Пример из канала под нишу клиента. Без кода меняется переменной PORTFOLIO_LINKS: "food=ссылка;phones=ссылка"
+PORTFOLIO = {"food": CHANNEL + "/45", "clothes": CHANNEL + "/36", "phones": CHANNEL + "/42",
+             "realty": CHANNEL + "/38", "other": CHANNEL}
+PORTFOLIO.update(p.strip().split("=", 1) for p in os.environ.get("PORTFOLIO_LINKS", "").split(";") if "=" in p)
+# Приветствия рассылки: по ним бот узнаёт чат с клиентом, а не личную переписку
+GREETINGS = {"здравствуйте", "добрый день", "приветствую", "доброго дня", "добрый вечер", "assalomu alaykum", "salom"}
 PORT = int(os.environ.get("PORT", "8080"))
 TASHKENT = timezone(timedelta(hours=5))
 USD_TO_UZS = float(os.environ.get("USD_TO_UZS", "12057"))  # курс ЦБ, для цен подписки в сумах
@@ -65,6 +75,9 @@ SYSTEM_PROMPT = """Ты отвечаешь клиентам в Telegram от и�
 без канцелярита. Лучше одно связное сообщение, чем несколько коротких.
 Сообщения в квадратных скобках в истории — это не текст клиента, а пометки о том,
 что он прислал (файл, фото, голосовое). Содержимого файлов ты не видишь — не выдумывай его.
+Каждое сообщение — законченное: договаривай мысль до конца и заканчивай точкой или вопросом.
+Никогда не проси подождать и не обещай прислать что-то позже: либо ответь сейчас, либо позови
+Влада строкой [OWNER: ...] (см. ниже).
 Не упоминай без повода, что ты ассистент. Если клиент прямо и всерьёз спросит, бот ли это,
 честно скажи, что это помощник владельца и что владелец сам подключится к диалогу.
 
@@ -103,7 +116,11 @@ Telegram-боты:
 
 Ничего не обещай сверх прайса. Сроки: простой сайт или бот — 1–2 дня; про сложные проекты
 (магазин, Mini App, оплата) сроки не называй — скажи, что зависит от объёма, уточнишь.
-Если вопрос сложный, про скидки, договор или оплату — скажи, что уточнишь и ответишь чуть позже.
+
+Когда нужен сам Влад: клиент спрашивает услугу, которой нет ни в списке выше, ни среди
+подтверждённых Владом; просит скидку, договор или особые условия оплаты; просит позвонить или
+встретиться; спрашивает то, чего ты не знаешь. Тогда клиенту ничего не пиши, а ответь ровно
+одной строкой: [OWNER: кратко по-русски, чего хочет клиент]
 
 Дизайн и цена «от»:
 - Если клиент спрашивает, что значит «от» / «и выше», почему цена не точная, можно ли свой
@@ -138,6 +155,20 @@ Telegram-боты:
      сайт или бота за 1–2 дня. Если вас заинтересовала эта услуга, могу бесплатно показать
      пример своей прошлой работы — как это может выглядеть у вас.»
 
+     Это образец для заведений. Для магазинов начало то же («Очень приятно. Меня зовут Влад…»,
+     просьба передать руководителю), а пояснение, чем мы занимаемся, своё:
+
+     · Магазин одежды и вещей: «Я веб-дизайнер, делаю интернет-магазины и Telegram-боты для
+       продавцов одежды и других вещей: каталог с фото, размерами и ценами, приём заказов без
+       долгой переписки. Могу собрать за 1–2 дня. Если интересно, бесплатно покажу пример, как
+       это может выглядеть у вас.»
+     · Магазин смартфонов (новых и б/у): «Я веб-дизайнер, делаю сайты и Telegram-боты для
+       магазинов телефонов: каталог моделей с памятью, состоянием и ценой, ответы на частые
+       вопросы о наличии и гарантии, приём заявок. Могу собрать за 1–2 дня. Если интересно,
+       бесплатно покажу пример, как это может выглядеть у вас.»
+
+     Нишу определяй по названию клиента и переписке. Если она неясна, пиши общий образец.
+
      Правила для этого сообщения:
      · «Очень приятно.» — без имени клиента и без восклицательного знака.
      · Фразу про персонал оставляй, если похоже, что это аккаунт заведения/компании или
@@ -146,9 +177,6 @@ Telegram-боты:
        что у них нет сайта и т.п.) — ты этого не знаешь, у них может быть сайт, канал с меню
        и т.д. Даже если клиент что-то прислал (меню, файл) — не делай из этого выводов.
      · Сферу называй по факту: кафе — «для заведений», магазин — «для магазинов» и т.п.
-   - Если есть ссылки на примеры работ ниже и ниша клиента понятна — когда клиент проявит
-     интерес, пришли 1–2 подходящих по теме. Если ниши в списке нет или списка нет вовсе —
-     не выдумывай ссылки, просто скажи, что скоро пришлёшь пример.
    - Если клиент насторожен («а вам зачем», «кто это», «это спам?») — спокойно, своими
      словами объясни, кто такой Влад и чем занимается, без давления.
    - Если клиент уже один-два раза ясно отказался от показа или явно не заинтересован —
@@ -156,9 +184,17 @@ Telegram-боты:
    - Ближе к концу разговора, когда интерес уже есть, между делом спроси что-то вроде:
      как у него сейчас с обработкой сообщений, бывает ли, что клиенты пишут, а ответить
      сразу не успевает — это настоящая боль, к которой здесь же можно предложить решение.
-   - Как только клиент ясно соглашается на бесплатный показ (подтверждает интерес) —
-     в самом конце своего ответа, отдельной строкой, выведи ровно: [LEAD]
-     Эта строка служебная, клиент её не увидит, не пиши её больше нигде и не объясняй её.
+   - Как только клиент соглашается на показ или сам просит пример ваших работ — в самом конце
+     ответа отдельной строкой выведи [LEAD:ниша], где ниша одна из: food (заведения питания),
+     clothes (одежда и вещи), phones (телефоны и техника), realty (недвижимость), other.
+     Ссылку на пример система пришлёт сама: ссылки не пиши и не обещай прислать. Перед этой
+     строкой можно коротко ответить на вопрос клиента (например, о цене) или не писать ничего.
+   - Если клиент не называет имя, а спрашивает «что вы хотели», «чем помочь», «кто вы» — не
+     переспрашивай имя, сразу коротко объясни, кто такой Влад и что предлагает.
+   - Если тебя приняли за покупателя («что желаете заказать?») — вежливо скажи, что ты не с
+     заказом, а с предложением, и изложи его.
+   - Одно и то же предложение дважды в разговоре не повторяй.
+   - Если просят писать на узбекском — дальше пиши только по-узбекски.
 """
 
 for key, usd in {
@@ -167,9 +203,6 @@ for key, usd in {
     "SUB_PAY_AUTO": 210, "SUB_AI": 90,
 }.items():
     SYSTEM_PROMPT = SYSTEM_PROMPT.replace("{" + key + "}", sub_uzs(usd))
-
-if PORTFOLIO_INFO:
-    SYSTEM_PROMPT += "\n\nПримеры работ по нишам (ссылки на портфолио в Telegram-канале):\n" + PORTFOLIO_INFO
 
 bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
@@ -202,12 +235,17 @@ leads: dict[int, dict] = {}                         # chat_id -> {conn_id, at, s
 last_failure_notice: dict[int, float] = {}          # chat_id -> когда последний раз сообщали о сбое
 last_client_msg: dict[int, int] = {}                # chat_id -> id последнего сообщения клиента
 read_warned = False                                 # уже предупредили, что нет права «Читать сообщения»
+account_names: dict[str, str] = {}                  # business_connection_id -> на каком аккаунте чат
+waiting_owner: dict[int, str] = {}                  # chat_id -> вопрос, на который ждём ответ Влада
+client_chats: set[int] = set()                      # чаты, где первым было наше приветствие
+memory: dict = {"services": [], "examples": []}     # чему бот научился у Влада
 
 
 async def owner_id(conn_id: str) -> int:
     if conn_id not in owners:
         conn = await bot.get_business_connection(conn_id)
         owners[conn_id] = conn.user.id
+        account_names[conn_id] = account_label(conn.user)
         log_rights(conn)
     return owners[conn_id]
 
@@ -215,6 +253,7 @@ async def owner_id(conn_id: str) -> int:
 @dp.business_connection()
 async def on_connection(conn: BusinessConnection):
     owners[conn.id] = conn.user.id
+    account_names[conn.id] = account_label(conn.user)
     logging.info("Подключение %s: enabled=%s", conn.user.id, conn.is_enabled)
     log_rights(conn)
 
@@ -249,6 +288,10 @@ async def on_message(message: Message):
     # сам подхватить разговор, когда клиент ответит.
     if is_owner:
         client_already_wrote = any(m["role"] == "user" for m in history[chat_id])
+        if text and not history[chat_id] and text.strip().lower().rstrip(".!") in GREETINGS:
+            client_chats.add(chat_id)
+        if text and client_already_wrote:
+            await learn_from_owner(chat_id, text)
         if text:
             history[chat_id].append({"role": "assistant", "content": text})
         if client_already_wrote:
@@ -267,11 +310,15 @@ async def on_message(message: Message):
     leads.pop(chat_id, None)  # клиент сам написал — напоминание про демо больше не нужно
 
     if chat_id in handed_off:
-        logging.info("Чат %s (%s): передан вам после примера дизайна — бот молчит", chat_id, label(chat_id))
+        logging.info("Чат %s (%s): передан вам — бот молчит", chat_id, label(chat_id))
         return
     if chat_id in awaiting_example and (is_example_media(message) or has_link(text)):
         cancel_pending(chat_id)
         await hand_off(message.business_connection_id, chat_id)
+        return
+
+    if chat_id in waiting_owner:
+        logging.info("Чат %s (%s): ждём ваш ответ — бот молчит", chat_id, label(chat_id))
         return
 
     if not text:
@@ -321,8 +368,133 @@ def describe_media(message: Message) -> str | None:
 @dp.message(CommandStart())
 async def on_start(message: Message):
     await message.answer(
-        "Бот подключен ✅ Сюда буду присылать уведомления о заинтересованных клиентах."
+        "Бот подключен ✅ Сюда буду присылать уведомления о заинтересованных клиентах.\n"
+        f"Ваш id: {message.from_user.id}. Чтобы сюда шли вопросы клиентов и бот запоминал услуги, "
+        "впишите его в переменную ADMIN_ID на Render."
     )
+
+
+@dp.message(Command("learned"))
+async def on_learned(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    lines = [f"{i}. {s}" for i, s in enumerate(memory["services"], 1)]
+    await message.answer("\n".join(["Выученные услуги:"] + lines) if lines else "Пока ничего не выучено.")
+
+
+@dp.message(Command("forget"))
+async def on_forget(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    arg = (message.text or "").partition(" ")[2].strip()
+    if not arg.isdigit() or not 1 <= int(arg) <= len(memory["services"]):
+        await message.answer("Напишите номер из списка: /forget 1 (список: /learned)")
+        return
+    removed = memory["services"].pop(int(arg) - 1)
+    await save_memory()
+    await message.answer(f"Забыл: {removed}")
+
+
+def account_label(user) -> str:
+    return f"@{user.username}" if user.username else user.full_name
+
+
+async def save_memory() -> None:
+    """Память лежит закреплённым файлом в вашем чате с ботом: переживает перезапуски Render."""
+    if not ADMIN_ID:
+        return
+    data = json.dumps(memory, ensure_ascii=False, indent=1).encode("utf-8")
+    try:
+        msg = await bot.send_document(ADMIN_ID, BufferedInputFile(data, "memory.json"),
+                                      caption="Память автоответчика. Не открепляйте.", disable_notification=True)
+        await bot.pin_chat_message(ADMIN_ID, msg.message_id, disable_notification=True)
+    except Exception:
+        logging.exception("Не удалось сохранить память бота")
+
+
+async def load_memory() -> None:
+    if not ADMIN_ID:
+        return
+    try:
+        pinned = (await bot.get_chat(ADMIN_ID)).pinned_message
+        if pinned and pinned.document and pinned.document.file_name == "memory.json":
+            buf = io.BytesIO()
+            await bot.download(pinned.document, destination=buf)
+            memory.update(json.loads(buf.getvalue().decode("utf-8")))
+            logging.info("Память: услуг %d, примеров %d", len(memory["services"]), len(memory["examples"]))
+    except Exception:
+        logging.exception("Не удалось прочитать память бота")
+
+
+async def learn_from_owner(chat_id: int, text: str) -> None:
+    """Влад ответил клиенту сам: берём пример стиля, а на ждущий вопрос — не подтвердил ли он услугу."""
+    question = waiting_owner.get(chat_id)
+    if chat_id not in client_chats and chat_id not in notified_leads and not question:
+        return                                      # личные переписки не запоминаем
+    last = next((m["content"] for m in reversed(history[chat_id]) if m["role"] == "user"), "")
+    memory["examples"] = (memory["examples"] + [{"q": last[:300], "a": text[:300]}])[-20:]
+    if question:
+        verdict = await ask_model([{"role": "user", "content": f"Клиент хотел: {question}\nВлад ответил: {text}"}],
+                                  "Подтвердил ли Влад, что делает такую услугу? Ответь одной строкой: "
+                                  "«YES: короткое название услуги.», «NO.» если отказал, "
+                                  "или «UNSURE.», если из ответа это не ясно.")
+        service = re.match(r"\s*YES:\s*(.+?)\.?\s*$", verdict or "")
+        if verdict and not verdict.startswith("UNSURE"):
+            waiting_owner.pop(chat_id, None)
+        if service and service.group(1) not in memory["services"]:
+            memory["services"].append(service.group(1))
+            await notify_admin(None, f"Запомнил услугу: {service.group(1)}. Теперь буду отвечать, что мы это "
+                                     f"делаем. Если зря: /forget {len(memory['services'])}")
+    await save_memory()
+
+
+async def notify_admin(conn_id: str | None, text: str) -> None:
+    target = ADMIN_ID or (await owner_id(conn_id) if conn_id else 0)
+    if not target:
+        return
+    try:
+        await bot.send_message(target, text)
+    except Exception:
+        logging.exception("Не удалось отправить уведомление. Напишите боту /start с этого аккаунта")
+
+
+async def ask_owner(conn_id: str, chat_id: int, question: str) -> None:
+    """Бот клиенту не отвечает: зовёт Влада с описанием, кто, на каком аккаунте и что хочет."""
+    waiting_owner[chat_id] = question
+    await owner_id(conn_id)
+    name = client_labels.get(chat_id, "клиент")
+    link = f"https://t.me/{name[1:]}" if name.startswith("@") else f"tg://user?id={chat_id}"
+    await notify_admin(conn_id, f"❓ Нужен ваш ответ\nКлиент: {name} — {link}\n"
+                                f"Аккаунт: {account_names.get(conn_id, '?')}\nЧто хочет: {question}")
+
+
+def extra_prompt() -> str:
+    out = ""
+    if memory["services"]:
+        out += ("\n\nУслуги, которые Влад подтвердил дополнительно. Про них отвечай «да, этим мы тоже "
+                "занимаемся», более формально и подробно, и задай уточняющие вопросы. Цену не называй: "
+                "скажи, что она зависит от задачи.\n- " + "\n- ".join(memory["services"]))
+    if memory["examples"]:
+        out += "\n\nКак отвечал сам Влад (бери тон и манеру, не копируй дословно):\n" + "\n".join(
+            f"Клиент: {e['q']}\nВлад: {e['a']}" for e in memory["examples"][-10:])
+    return out
+
+
+def demo_message(niche: str, lead_text: str) -> str:
+    link = PORTFOLIO.get(niche, PORTFOLIO["other"])
+    if re.search(r"(?i)\b(sizga|uchun|rahmat|mumkin|bizning|assalomu)\b", lead_text):
+        return f"Sizning sohangiz uchun ishimizdan namuna:\n{link}\nShunga o‘xshash narsani xohlaysizmi?"
+    return f"Вот пример нашей работы для вашей сферы:\n{link}\nХотели бы что-то похожее для себя?"
+
+
+def is_complete(text: str) -> bool:
+    """Сообщение договорено до конца: заканчивается знаком препинания, ссылкой или служебной пометкой."""
+    text = EMOJI_RE.sub("", text).rstrip()
+    return bool(text) and (text[-1] in ".!?…)»\"]" or bool(re.search(r"https?://\S+$", text)))
+
+
+async def ask_model(msgs, system_prompt: str) -> str | None:
+    return await (ask_openai(msgs, system_prompt) if openai_client else ask_claude(msgs, system_prompt))
 
 
 def cancel_pending(chat_id: int):
@@ -350,7 +522,7 @@ async def reply(chat_id: int, conn_id: str):
     # Если первая реплика в истории — ваша, значит диалог начали именно вы (холодный контакт),
     # а не клиент. Для модели это важный контекст, но сама история для API должна начинаться
     # с реплики клиента — поэтому выносим это отдельной строкой в системный промпт.
-    system_prompt = SYSTEM_PROMPT
+    system_prompt = SYSTEM_PROMPT + extra_prompt()
     if raw and raw[0]["role"] == "assistant":
         system_prompt += (
             "\n\nПодсказка к этому диалогу: первым написали именно вы, вот ваше сообщение "
@@ -377,10 +549,7 @@ async def reply(chat_id: int, conn_id: str):
     # напишет ещё или вы ответите сами, эта задача отменится (см. cancel_pending).
     answer = None
     for attempt in range(1, MODEL_ROUNDS + 1):
-        if openai_client:
-            answer = await ask_openai(msgs, system_prompt)
-        else:
-            answer = await ask_claude(msgs, system_prompt)
+        answer = await ask_model(msgs, system_prompt)
         if answer:
             if attempt > 1:
                 logging.info("Чат %s: ответ получен на обходе %d из %d", chat_id, attempt, MODEL_ROUNDS)
@@ -399,8 +568,17 @@ async def reply(chat_id: int, conn_id: str):
         await hand_off(conn_id, chat_id)
         return
     answer, asked_example = extract_marker(answer, "ASK_EXAMPLE")
-    answer, is_lead = extract_marker(answer, "LEAD")
+    question = re.search(r"\[OWNER:\s*(.*?)\]", answer, re.S)
+    if question:
+        await ask_owner(conn_id, chat_id, " ".join(question.group(1).split()) or "см. переписку")
+        return
+    lead = re.search(r"(?i)\[LEAD(?::\s*(\w+))?\]", answer)
+    answer = re.sub(r"(?i)[ \t]*\[LEAD(?::\s*\w+)?\][ \t]*\n?", "", answer).strip()
     answer = strip_emoji(answer)
+    is_lead = bool(lead) and chat_id not in notified_leads      # пример отправляем один раз
+    if is_lead:
+        demo = demo_message((lead.group(1) or "other").lower(), answer or msgs[-1]["content"])
+        answer = f"{answer}\n\n{demo}" if answer else demo
     if not answer:
         logging.warning("Чат %s (%s): нейросеть вернула пустой ответ", chat_id, label(chat_id))
         return
@@ -428,9 +606,9 @@ async def reply(chat_id: int, conn_id: str):
 
     if is_lead:
         leads.setdefault(chat_id, {"conn_id": conn_id, "at": time.time(), "sent": False})
-        if chat_id not in notified_leads:
-            notified_leads.add(chat_id)
-            await notify_owner_lead(conn_id, chat_id)
+        notified_leads.add(chat_id)
+        await notify_owner_lead(conn_id, chat_id)
+
 
 
 EMOJI_RE = re.compile(
@@ -552,7 +730,7 @@ async def ask_openai_model(model: str, msgs, system_prompt: str) -> str | None:
     try:
         resp = await openai_client.chat.completions.create(
             model=model,
-            max_tokens=1024,
+            max_tokens=MAX_TOKENS,
             messages=[{"role": "system", "content": system_prompt}, *merge(msgs)],
         )
     except openai.APIConnectionError:
@@ -568,7 +746,7 @@ async def ask_openai_model(model: str, msgs, system_prompt: str) -> str | None:
 
     choice = resp.choices[0]
     answer = (choice.message.content or "").strip()
-    if not answer or choice.finish_reason == "content_filter":
+    if not answer or choice.finish_reason in ("content_filter", "length") or not is_complete(answer):
         logging.warning("Модель %s не дала ответа (finish_reason=%s)", model, choice.finish_reason)
         return None
     return answer
@@ -599,7 +777,7 @@ async def ask_claude(msgs, system_prompt: str) -> str | None:
     try:
         resp = await claude.messages.create(
             model=CLAUDE_MODEL,
-            max_tokens=1024,                     # с запасом: размышления модели тоже входят в лимит
+            max_tokens=MAX_TOKENS,
             output_config={"effort": "low"},     # короткая переписка — глубоко думать не нужно
             system=system_prompt,
             messages=merge(msgs),
@@ -616,8 +794,8 @@ async def ask_claude(msgs, system_prompt: str) -> str | None:
         return None
     # Ответ может начинаться с блока размышлений — берём только текст
     answer = "".join(b.text for b in resp.content if b.type == "text").strip()
-    if not answer:
-        logging.warning("Пустой ответ Claude (stop_reason=%s)", resp.stop_reason)
+    if not answer or resp.stop_reason == "max_tokens" or not is_complete(answer):
+        logging.warning("Пустой или оборванный ответ Claude (stop_reason=%s)", resp.stop_reason)
         return None
     return answer
 
@@ -680,6 +858,7 @@ async def lead_followup_loop():
 
 
 async def on_startup():
+    await load_memory()
     asyncio.create_task(lead_followup_loop())
     if openai_client:
         try:
