@@ -1081,11 +1081,15 @@ async def lead_followup_loop():
 BLUE, GREEN, RED = ButtonStyle.PRIMARY, ButtonStyle.SUCCESS, ButtonStyle.DANGER
 
 
-def btn(text: str, data: str | None = None, style=None, url: str | None = None) -> InlineKeyboardButton:
-    """Кнопка: синяя (основное действие), зелёная (хорошее: заказать, оплатить), красная (пауза, отказ)."""
+def btn(text: str, data: str | None = None, style=None, url: str | None = None,
+        icon: str | None = None) -> InlineKeyboardButton:
+    """Кнопка: синяя (основное действие), зелёная (хорошее: заказать, оплатить), красная (пауза, отказ).
+    icon — id премиум-смайлика, который Telegram рисует перед текстом (нужен Premium у владельца бота)."""
     kw = {"text": text, "url": url} if url else {"text": text, "callback_data": data}
     if style:
         kw["style"] = style
+    if icon:
+        kw["icon_custom_emoji_id"] = icon
     return InlineKeyboardButton(**kw)
 
 
@@ -1145,6 +1149,12 @@ def valid_emoji(text: str) -> bool:
     return 0 < len(text) <= 16 and not any(ch.isalnum() or ch.isspace() for ch in text)
 
 
+def strip_emoji(text: str) -> str:
+    """Текст кнопки без смайлика в начале (его заменяет премиум-значок)."""
+    head, sep, rest = text.partition(" ")
+    return rest if sep and not any(ch.isalnum() for ch in head) else text
+
+
 def button_text(lang: str, key: str) -> str:
     conf = button_conf(key)
     text = (conf.get("text") or {}).get(lang) or default_text(lang, key)
@@ -1158,9 +1168,13 @@ def button_style(key: str) -> str:
 
 def ebtn(lang: str, key: str, data: str | None = None, url: str | None = None) -> InlineKeyboardButton | None:
     """Кнопка меню клиента с правками из панели; скрытая — None."""
-    if button_conf(key).get("hidden"):
+    conf = button_conf(key)
+    if conf.get("hidden"):
         return None
-    return btn(button_text(lang, key), data, STYLE_BY_NAME[button_style(key)], url=url)
+    text, icon = button_text(lang, key), conf.get("emoji_id")
+    if icon:
+        text = strip_emoji(text)
+    return btn(text, data, STYLE_BY_NAME[button_style(key)], url=url, icon=icon)
 
 
 def menu_order() -> list[str]:
@@ -1168,8 +1182,48 @@ def menu_order() -> list[str]:
     return order + [k for k in MENU_KEYS if k not in order]
 
 
+icons_warned = False
+
+
+def without_icons(markup):
+    """Та же клавиатура, но премиум-значки заменены обычными смайликами; None — если значков не было."""
+    if not isinstance(markup, InlineKeyboardMarkup):
+        return None
+    fallback = {c.get("emoji_id"): c.get("emoji") for c in memory["buttons"].values() if isinstance(c, dict)}
+    rows, changed = [], False
+    for row in markup.inline_keyboard:
+        new_row = []
+        for b in row:
+            if b.icon_custom_emoji_id:
+                changed = True
+                emoji = fallback.get(b.icon_custom_emoji_id)
+                b = b.model_copy(update={"icon_custom_emoji_id": None,
+                                         "text": f"{emoji} {b.text}" if emoji else b.text})
+            new_row.append(b)
+        rows.append(new_row)
+    return InlineKeyboardMarkup(inline_keyboard=rows) if changed else None
+
+
 async def show(message: Message | None, chat_id: int, text: str, markup=None, edit: bool = True) -> None:
-    """Обновляет экран на месте (нажатие кнопки) или присылает новый."""
+    """Обновляет экран на месте (нажатие кнопки) или присылает новый. Если Telegram не принял
+    премиум-значки на кнопках, повторяет с обычными смайликами и один раз говорит об этом админу."""
+    global icons_warned
+    try:
+        await show_once(message, chat_id, text, markup, edit)
+    except Exception as e:
+        plain = without_icons(markup)
+        if plain is None:
+            raise
+        logging.warning("Telegram не принял премиум-смайлики на кнопках: %s", e)
+        await show_once(message, chat_id, text, plain, edit)
+        if not icons_warned and ADMIN_ID:
+            icons_warned = True
+            await bot.send_message(ADMIN_ID, "⚠️ Telegram не показал премиум-смайлики на кнопках, клиенты видят "
+                                             f"обычные. Премиум-значки на кнопках работают, только если у владельца "
+                                             f"бота есть Telegram Premium.\nОтвет Telegram: {html.escape(str(e))[:200]}")
+
+
+async def show_once(message: Message | None, chat_id: int, text: str, markup=None, edit: bool = True) -> None:
     if edit and message is not None:
         try:
             await message.edit_text(text, reply_markup=markup, parse_mode="HTML", disable_web_page_preview=True)
@@ -1587,7 +1641,8 @@ def button_screen(key: str):
     lines = [f"🎨 <b>{html.escape(EDITABLE[key][0])}</b>",
              f"Цвет: {STYLE_DOT[button_style(key)]} {STYLE_RU[button_style(key)]}",
              "Сейчас: " + ("🙈 скрыта, клиенты её не видят" if conf.get("hidden") else "👁 показана"),
-             "Смайлик для всех языков: " + (f"{conf['emoji']} (ваш)" if conf.get("emoji") else "как в тексте"),
+             "Смайлик для всех языков: " + (f"{conf['emoji']} ({'премиум' if conf.get('emoji_id') else 'ваш'})"
+                                             if conf.get("emoji") else "как в тексте"),
              "", "Текст на языках (✏️ — изменён вами):"]
     for lang, (flag, _name) in tx.LANGS.items():
         lines.append(f"{flag} {html.escape(button_text(lang, key))}{' ✏️' if lang in own else ''}")
@@ -1648,8 +1703,8 @@ async def on_button_editor(cb: CallbackQuery, msg: Message | None, action: str, 
         admin_input[ADMIN_ID] = f"emo:{key}"
         await cb.answer()
         await bot.send_message(
-            ADMIN_ID, f"Пришлите один смайлик для кнопки «{button_text('ru', key)}». Он встанет вместо "
-                      "прежнего сразу на всех 7 языках.\n«-» — вернуть смайлики как в тексте. Отмена: /admin")
+            ADMIN_ID, f"Пришлите один смайлик для кнопки «{button_text('ru', key)}», можно премиум. Он встанет "
+                      "вместо прежнего сразу на всех 7 языках.\n«-» — вернуть смайлики как в тексте. Отмена: /admin")
         return
     elif action in ("bo", "bu", "bor"):
         if action == "bu" and key in MENU_KEYS:
@@ -1780,16 +1835,25 @@ async def on_admin_message(message: Message) -> None:
     text = (message.text or "").strip()
     if mode and mode.startswith("emo:") and text:
         key = mode[4:]
+        premium = next((e.custom_emoji_id for e in (message.entities or [])
+                        if e.type == "custom_emoji" and e.custom_emoji_id), None)
         if text == "-":
             button_conf(key).pop("emoji", None)
+            button_conf(key).pop("emoji_id", None)
             note = "Вернул смайлики как в тексте."
         elif not valid_emoji(text):
             admin_input[ADMIN_ID] = mode
             await message.answer("Нужен только смайлик, без букв, цифр и пробелов. Пришлите ещё раз. Отмена: /admin")
             return
         else:
-            memory["buttons"].setdefault(key, {})["emoji"] = text
-            note = f"✅ Смайлик {text} стоит на кнопке на всех языках."
+            conf = memory["buttons"].setdefault(key, {})
+            conf["emoji"] = text
+            if premium:
+                conf["emoji_id"] = premium
+                note = "✅ Премиум-смайлик стоит на кнопке на всех языках (виден, если у владельца бота есть Premium)."
+            else:
+                conf.pop("emoji_id", None)
+                note = f"✅ Смайлик {text} стоит на кнопке на всех языках."
         await save_memory()
         await message.answer(note)
         await show(None, ADMIN_ID, *button_screen(key), edit=False)
