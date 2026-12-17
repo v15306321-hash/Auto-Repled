@@ -6,6 +6,29 @@ from datetime import datetime, timedelta, timezone
 
 # Узбекистан: UTC+5 круглый год, перехода на летнее время нет.
 TASHKENT = timezone(timedelta(hours=5))
+# Часовые пояса стран поиска (без перехода на летнее время, кроме Молдовы: см. country_tz)
+COUNTRY_UTC = {"uz": 5, "kz": 5, "kg": 6, "am": 4, "ge": 4, "md": 2}
+
+
+def _last_sunday(year: int, month: int) -> datetime:
+    day = datetime(year, month + 1, 1, tzinfo=timezone.utc) - timedelta(days=1)
+    return day - timedelta(days=(day.weekday() + 1) % 7)
+
+
+def country_tz(country: str | None, at: datetime | None = None) -> timezone:
+    """Местное время заведения. Молдова летом (последнее воскресенье марта — октября) живёт по UTC+3."""
+    hours = COUNTRY_UTC.get(country or "uz", 5)
+    if country == "md":
+        at = (at or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        start = _last_sunday(at.year, 3).replace(hour=1)
+        end = _last_sunday(at.year, 10).replace(hour=1)
+        if start <= at < end:
+            hours = 3
+    return timezone(timedelta(hours=hours))
+
+
+def local_hour(at: datetime, country: str | None) -> int:
+    return at.astimezone(country_tz(country, at)).hour
 
 # При равенстве очков побеждает категория, которая стоит раньше.
 CATEGORY_ORDER = ["coffee", "asian", "bar", "national", "restaurant"]
@@ -15,19 +38,35 @@ CATEGORY_RU = {
     "bar": "бар / кальянная",
     "national": "национальная кухня",
     "restaurant": "ресторан (разная кухня)",
+    "clothes": "магазин одежды и вещей",
+    "phones": "магазин смартфонов",
+    "dental": "стоматология",
+    "fitness": "фитнес-клуб / спортзал",
+    "beauty": "салон красоты",
+    "clinic": "медицинская клиника",
+    "hotel": "гостиница / отель",
+    "auto": "автосервис / мойка",
 }
 
 # Когда писать (местное время, час начала включительно, час конца не включительно).
 WINDOWS = {
-    "coffee": (9, 11),        # кофейня: утром
+    "coffee": (17, 19),       # кофейня: вечером
     "asian": (9, 11),         # паназиатская кухня: утром
     "national": (12, 14),     # национальная кухня: в обед
-    "bar": (12, 14),          # бар и кальянная: тоже в обед
-    "restaurant": (17, 19),   # обычный ресторан: вечером
+    "bar": (9, 11),           # бар и кальянная: утром
+    "restaurant": (12, 14),   # обычный ресторан: в обед
+    "phones": (10, 12),       # магазин смартфонов: до обеда
+    "clothes": (14, 17),      # магазин одежды: после обеда
+    "dental": (10, 12),       # стоматология: утром, до основного потока пациентов
+    "beauty": (12, 14),       # салон красоты: в обеденный перерыв
+    "fitness": (15, 17),      # фитнес-клуб: днём, до вечернего наплыва
+    "clinic": (10, 12),       # клиника: утром, как стоматология
+    "hotel": (14, 16),        # гостиница: после выезда и уборки, до вечернего заезда
+    "auto": (11, 13),         # автосервис: когда утренние машины уже приняты
 }
 
 _PATTERNS = {
-    "coffee": [r"кофейн\w*", r"\bcoffee\b", r"\bкофе\b", r"espresso", r"капучино", r"\bлатте\b",
+    "coffee": [r"кофейн\w*", r"\bcoffee?\b", r"matcha|матча", r"americano|американо",r"\bкофе\b", r"espresso", r"капучино", r"\bлатте\b",
                r"qahvaxona", r"\bqahva\b", r"пекарн\w*", r"кондитерск\w*", r"bakery", r"выпечк\w*",
                r"круассан\w*", r"десерт\w*"],
     "asian": [r"суши", r"\bsushi\b", r"ролл\w*", r"\bwok\b", r"\bвок\b", r"рамен", r"ramen", r"лапш\w*",
@@ -59,20 +98,31 @@ def classify_category(texts: list[str]) -> str:
 # ---------------------------------------------------------------- язык
 
 _UZ_CYR = re.compile(r"[ЎўҚқҒғҲҳ]")
+# казахские и киргизские буквы (в узбекской кириллице их нет): такой текст не русский
+_KZ_KG = re.compile(r"[ӘәҢңӨөҰұҮүҺһІі]")
 _UZ_APOS = re.compile(r"\b[oOgG][‘’ʻʼ'`´]")
 _UZ_WORDS = {
     "va", "uchun", "bilan", "bizning", "bizda", "taom", "taomlar", "manzil", "buyurtma", "buyurtmalar",
     "yetkazib", "narxi", "mazali", "kelib", "vaqti", "soat", "gacha", "kuni", "yangi", "menyu",
     "xush", "kelibsiz", "bepul", "aksiya", "chegirma", "bron", "stol", "ochiq", "kunlik",
+    "bor", "sotiladi", "orqali", "mahsulotlari", "viloyatlarga", "sifat", "jonatiladi", "xotira",
+}
+# Узбекский кириллицей часто пишут без ў, қ, ғ, ҳ: узнаём по частым словам.
+_UZ_CYR_WORDS = {
+    "ассалом", "ассалому", "алейкум", "алеком", "хурматли", "учун", "билан", "бор", "йук", "нархи", "сотилади",
+    "буюртма", "заказга", "буса", "булса", "хамма", "хаммаси", "кулимизда", "саволлар", "харидорлар", "ва",
+    "янги", "керак", "оламиз", "сотамиз", "манзил",
 }
 
 
 def post_language(text: str) -> str | None:
-    """'uz', 'ru' или None, если текст слишком короткий или нейтральный (например, английский)."""
+    """'uz', 'ru', 'other' (казахский, киргизский) или None, если текст слишком короткий или нейтральный (например, английский)."""
     letters = re.findall(r"[A-Za-zА-Яа-яЁёЎўҚқҒғҲҳ]", text or "")
     if len(letters) < 8:
         return None
-    if len(_UZ_CYR.findall(text)) >= 2:
+    if len(_KZ_KG.findall(text)) >= 2:
+        return "other"
+    if len(_UZ_CYR.findall(text)) >= 2 or len(set(re.findall(r"[а-яё]+", text.lower())) & _UZ_CYR_WORDS) >= 2:
         return "uz"
     latin = sum(1 for ch in letters if ch.isascii())
     if latin / len(letters) >= 0.7:
@@ -96,6 +146,14 @@ def detect_language(texts: list[str]) -> str:
     if total == 0:
         return "ru"
     return "uz" if uz >= 2 and uz / total >= 0.8 else "ru"
+
+
+def writes_russian(texts: list[str]) -> bool:
+    """Можно ли писать по-русски. texts: [название и описание, описание, посты...].
+    Есть посты: русских не меньше двух и не меньше узбекских. Нет постов: хоть что-то по-русски."""
+    langs = [post_language(t) for t in texts if t]
+    ru, other = langs.count("ru"), langs.count("uz") + langs.count("other")
+    return ru >= (2 if len(texts) > 2 else 1) and ru >= other
 
 
 # ---------------------------------------------------------------- приветствия

@@ -184,11 +184,15 @@ _PHONE_INTL = re.compile(
 _PHONE_LOCAL = re.compile(
     r"(?<![\d+])\(?(9[0-9]|8[0-9]|7[0-9]|6[0-9]|33|55)\)?[\s\-.]*(\d{3})[\s\-.]*(\d{2})[\s\-.]*(\d{2})(?!\d)"
 )
+# Номера других стран поиска, только с кодом страны: код -> сколько цифр после него
+_FOREIGN_LEN = {"7": 10, "996": 9, "374": 8, "995": 9, "373": 8}
+_PHONE_FOREIGN = re.compile(r"(?<![\d+])\+\s*(7|996|374|995|373)((?:[\s\-().]*\d){8,10})(?!\d)")
 _PHONE_HINT = re.compile(r"тел|tel|☎|📞|бронь|заказ|bron|buyurtma|звони|контакт|whatsapp|phone|номер", re.I)
 
 
 def extract_phones(text: str | None) -> list[str]:
-    """Узбекские номера в виде +998XXXXXXXXX. Короткие 9-значные берём только рядом со словами «тел/бронь/заказ»."""
+    """Номера в виде +998XXXXXXXXX. Короткие 9-значные (узбекские) берём только рядом со словами «тел/бронь/заказ».
+    Номера Казахстана (+77…), Кыргызстана, Армении, Грузии и Молдовы — только с кодом страны."""
     if not text:
         return []
     out: list[str] = []
@@ -197,8 +201,15 @@ def extract_phones(text: str | None) -> list[str]:
             num = "+998" + "".join(m.groups())
             if num not in out:
                 out.append(num)
+        for m in _PHONE_FOREIGN.finditer(line):
+            code, rest = m.group(1), re.sub(r"\D", "", m.group(2))
+            if len(rest) != _FOREIGN_LEN[code] or (code == "7" and not rest.startswith("7")):
+                continue                                  # +7 9… — это Россия, туда не пишем
+            num = f"+{code}{rest}"
+            if num not in out:
+                out.append(num)
         if _PHONE_HINT.search(line):
-            stripped = _PHONE_INTL.sub(" ", line)
+            stripped = _PHONE_FOREIGN.sub(" ", _PHONE_INTL.sub(" ", line))
             for m in _PHONE_LOCAL.finditer(stripped):
                 num = "+998" + "".join(m.groups())
                 if num not in out:

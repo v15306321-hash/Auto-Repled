@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import re
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -54,13 +55,20 @@ ACCOUNT_COLUMNS = [
 ]
 
 
+# Excel считает формулой всё, что начинается с этих знаков, а названия и описания пишут чужие люди
+_FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
+_USERS_OR_PHONES = re.compile(r"(@\w+|\+\d[\d ]*)(, (@\w+|\+\d[\d ]*))*")
+
+
 def _cell(value):
     if isinstance(value, bool):
         return "да" if value else "нет"
-    if isinstance(value, (list, tuple)):
-        return ", ".join(str(v) for v in value)
     if value is None:
         return ""
+    if isinstance(value, (list, tuple)):
+        value = ", ".join(str(v) for v in value)
+    if isinstance(value, str) and value.startswith(_FORMULA_START) and not _USERS_OR_PHONES.fullmatch(value):
+        return "'" + value
     return value
 
 
@@ -80,6 +88,7 @@ def select_leads(rows: list[dict], top: int, cities: list[str] | None = None,
         r for r in rows
         if r["tier"] and r["clean"] and r["venue_score"] >= config.MIN_VENUE_SCORE
         and (not cities or r["city"] in cities)
+        and not config.blacklisted(r.get("title"), r.get("niche"))
     ]
     good.sort(key=lambda r: r["score"], reverse=True)
     if not per_city_cap:

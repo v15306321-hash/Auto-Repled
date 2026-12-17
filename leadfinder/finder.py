@@ -16,15 +16,19 @@ import asyncio
 import itertools
 import json
 import logging
+import math
 import os
 import random
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 from telethon import TelegramClient, errors, functions, types
 
+import alerts
 import analyze
+import fsutil
 import config
 import report
 
@@ -37,7 +41,20 @@ log = logging.getLogger("leadfinder")
 
 async def sleep(seconds: float) -> None:
     """Пауза. Вынесена отдельно, чтобы тесты не ждали по-настоящему."""
+    while seconds > 30:                          # долгую паузу делим: сторож должен видеть, что мы живы
+        alerts.beat()
+        await asyncio.sleep(30)
+        seconds -= 30
+    alerts.beat()
     await asyncio.sleep(seconds)
+
+
+# сбои связи и самого Telegram: канал тут ни при чём, прочитаем в следующий раз
+TRANSIENT = (errors.ServerError, errors.TimedOutError, ConnectionError, OSError, asyncio.TimeoutError)
+# беды аккаунта: продолжать им бессмысленно
+ACCOUNT_BROKEN = (errors.UnauthorizedError, errors.AuthKeyError, errors.FloodError)
+MAX_TRANSIENT_IN_A_ROW = 10
+READ_TIMEOUT = 180
 
 
 class FloodTooLong(Exception):
@@ -73,7 +90,7 @@ class State:
                        ensure_ascii=False),
             encoding="utf-8",
         )
-        os.replace(tmp, self.path)
+        fsutil.replace_retrying(tmp, self.path)       # файл может держать антивирус или другой скрипт
 
 
 # ---------------------------------------------------------------- обёртки над Telegram
@@ -82,7 +99,10 @@ async def tg_call(client, request, retries: int = 4):
     """Вызов API с ожиданием FloodWait (Telegram сам говорит, сколько подождать)."""
     for _ in range(retries):
         try:
-            return await client(request)
+            # после обрыва сети запрос может не вернуться никогда: выходим с ошибкой, поиск перезапустят
+            result = await asyncio.wait_for(client(request), 120)
+            alerts.beat()
+            return result
         except errors.FloodWaitError as e:
             wait = int(e.seconds) + 2
             if wait > config.MAX_FLOOD_WAIT:
@@ -93,12 +113,17 @@ async def tg_call(client, request, retries: int = 4):
 
 
 async def read_messages(client, peer, limit: int) -> list:
+    async def collect() -> list:
+        out = []
+        async for m in client.iter_messages(peer, limit=limit):
+            alerts.beat()
+            out.append(m)
+        return out
+
     for _ in range(4):
         try:
-            out = []
-            async for m in client.iter_messages(peer, limit=limit):
-                out.append(m)
-            return out
+            # после обрыва сети чтение может не закончиться никогда
+            return await asyncio.wait_for(collect(), READ_TIMEOUT)
         except errors.FloodWaitError as e:
             wait = int(e.seconds) + 2
             if wait > config.MAX_FLOOD_WAIT:
@@ -149,7 +174,7 @@ def add_channel(state: State, ch, query: str, niche: str, city: str | None) -> i
         return 0
     username = channel_username(ch)
     title = getattr(ch, "title", "") or ""
-    if not username or config.TITLE_BLACKLIST.search(title):
+    if not username or config.blacklisted(title, niche):
         return 0
     key = f"c{ch.id}"
     c = state.candidates.get(key)
@@ -223,23 +248,36 @@ def resolve_niches(arg: str, extra_words: list[str]) -> list[str]:
 
 def build_queries(city_keys: list[str], niche_keys: list[str],
                   max_queries: int | None = None) -> list[tuple[str, str, str]]:
-    """(запрос, ниша, город). Города чередуются, чтобы при остановке были охвачены все."""
-    per_city: list[list[tuple[str, str, str]]] = []
-    for ck in city_keys:
-        items = []
-        for nk in niche_keys:
-            for word in config.NICHES[nk]["words"]:
-                for cq in config.CITIES[ck]["queries"]:
-                    items.append((f"{word} {cq}", nk, ck))
-        per_city.append(items)
+    """(запрос, ниша, город). Страны по очереди (Узбекистан первым), внутри страны города чередуются,
+    чтобы при остановке были охвачены все города страны."""
+    order = {c: i for i, c in enumerate(config.COUNTRY_ORDER)}
+    countries = sorted({config.country_of(ck) for ck in city_keys}, key=lambda c: order.get(c, len(order)))
     out: list[tuple[str, str, str]] = []
     seen: set[str] = set()
-    for group in itertools.zip_longest(*per_city):
-        for item in group:
-            if item and item[0] not in seen:
-                seen.add(item[0])
-                out.append(item)
+    for country in countries:
+        per_city: list[list[tuple[str, str, str]]] = []
+        for ck in city_keys:
+            if config.country_of(ck) != country:
+                continue
+            items = []
+            for nk in niche_keys:
+                for word in config.NICHES[nk]["words"]:
+                    for cq in config.CITIES[ck]["queries"]:
+                        items.append((f"{word} {cq}", nk, ck))
+            per_city.append(items)
+        for group in itertools.zip_longest(*per_city):
+            for item in group:
+                if item and item[0] not in seen:
+                    seen.add(item[0])
+                    out.append(item)
     return out[:max_queries] if max_queries else out
+
+
+def todo_for_run(queries: list[tuple[str, str, str]], done: set[str], limit: int) -> list[tuple[str, str, str]]:
+    """Невыполненные запросы на этот запуск, по порядку стран: следующая страна начинается только тогда,
+    когда по предыдущей (сначала Узбекистан) все запросы выполнены."""
+    todo = [q for q in queries if q[0] not in done]
+    return todo[:limit] if limit else todo
 
 
 async def discover(client, state: State, queries, with_accounts: bool = True) -> None:
@@ -319,21 +357,41 @@ async def enrich_user(client, c: dict) -> None:
     c["enriched"] = True
 
 
-async def enrich_pending(client, state: State, channel_limit: int, account_limit: int) -> None:
-    pending = [c for c in state.candidates.values() if not c.get("enriched")]
+def mark_owner(state: State, known: set[str], account: str) -> None:
+    """Запоминает, каким аккаунтом найден кандидат: access_hash годится только для него."""
+    for key, c in state.candidates.items():
+        if key not in known:
+            c.setdefault("account", account)
+
+
+async def enrich_pending(client, state: State, channel_limit: int, account_limit: int,
+                         account: str | None = None) -> None:
+    pending = [c for c in state.candidates.values()
+               if not c.get("enriched") and c.get("account") in (None, account)]
     pending.sort(key=lambda c: (c["kind"] != "channel", -len(c.get("found_via", [])), c["key"]))
     channels = [c for c in pending if c["kind"] == "channel"][:channel_limit]
     accounts = [c for c in pending if c["kind"] == "user"][:account_limit]
     todo = channels + accounts
     log.info("Проверяю каналов: %d, аккаунтов: %d", len(channels), len(accounts))
+    failures = 0
     for i, c in enumerate(todo, 1):
         try:
             if c["kind"] == "channel":
                 await enrich_channel(client, c)
             else:
                 await enrich_user(client, c)
+            failures = 0
         except FloodTooLong:
             raise
+        except ACCOUNT_BROKEN:                       # иначе все каналы навсегда получили бы пометку об ошибке
+            state.save()
+            raise
+        except TRANSIENT as e:
+            failures += 1
+            log.info("Не прочитал @%s (%s), вернусь к нему позже", c.get("username"), type(e).__name__)
+            if failures >= MAX_TRANSIENT_IN_A_ROW:
+                state.save()
+                raise
         except Exception as e:                       # один сбойный канал не должен ронять весь запуск
             c["error"] = type(e).__name__
             c["enriched"] = True
@@ -345,14 +403,22 @@ async def enrich_pending(client, state: State, channel_limit: int, account_limit
     state.save()
 
 
-async def snowball(client, state: State, niches: list[str], limit: int) -> int:
+def excluded_niche(c: dict) -> bool:
+    """Канал из убранной ниши (салоны красоты и всё подобное)."""
+    return bool(set(c.get("niches") or []) & set(config.EXCLUDED_NICHES)
+                or config.BEAUTY.search(f"{c.get('title') or ''}\n{c.get('about') or ''}"))
+
+
+async def snowball(client, state: State, niches: list[str], limit: int, account: str | None = None) -> int:
     """Рекомендации Telegram «похожие каналы» у живых каналов: так находятся соседи по нише."""
     if not hasattr(functions.channels, "GetChannelRecommendationsRequest"):
         return 0
     now = datetime.now(UTC)
     seeds = []
     for c in state.candidates.values():
-        if c["kind"] == "channel" and c.get("enriched") and not c.get("rec_done") and not c.get("error"):
+        if c["kind"] == "channel" and c.get("enriched") and not c.get("rec_done") and not c.get("error") and c.get("account") in (None, account):
+            if excluded_niche(c):
+                continue                                  # от салонов красоты «похожие» тянут такие же салоны
             if analyze.analyze_channel(c, now, niches)["tier"] == "A":
                 seeds.append(c)
     added = 0
@@ -365,6 +431,12 @@ async def snowball(client, state: State, niches: list[str], limit: int) -> int:
                                      c.get("city_hint"))
         except FloodTooLong:
             raise
+        except ACCOUNT_BROKEN:
+            state.save()
+            raise
+        except TRANSIENT as e:
+            log.info("Рекомендации для @%s не получил (%s), спрошу позже", c.get("username"), type(e).__name__)
+            continue
         except Exception as e:
             log.info("Рекомендации для @%s недоступны: %s", c.get("username"), type(e).__name__)
         c["rec_done"] = True
@@ -387,9 +459,36 @@ def setup_logging() -> None:
             root.addHandler(h)
 
 
-async def cmd_login(_args) -> None:
-    client = make_client()
-    await client.start()            # телефон, код и пароль двухэтапной защиты спрашивает сам, в этом окне
+def session_names(arg: str | None) -> list[str]:
+    """Имена входов (аккаунтов) через запятую. Каждое имя — отдельный файл data/<имя>.session."""
+    names = [n.strip() for n in (arg or "leadfinder").split(",") if n.strip()]
+    bad = [n for n in names if not re.fullmatch(r"[A-Za-z0-9_-]+", n) or n in ("outreach", "watchdog")]
+    if bad or not names:
+        sys.exit("Имя входа: латиница, цифры, _ и -; имя outreach занято под рассылку. Неверно: " + ", ".join(bad or ["пусто"]))
+    return list(dict.fromkeys(names))
+
+
+def ask_password_visibly() -> str:
+    """Пароль двухэтапной защиты с видимыми символами: скрытый ввод в консоли не у всех принимает вставку.
+    Пустой Enter не пропускаем: Telethon принял бы его за просьбу прислать новый код."""
+    while True:
+        value = input("Password (visible on screen, press Enter after it): ").strip()
+        if value:
+            return value
+
+
+async def cmd_login(args) -> None:
+    client = make_client(session_names(getattr(args, "session", None))[0])
+    # Код и пароль двухэтапной защиты спрашивает сам, в этом окне; номер можно передать через --phone.
+    extra = {}
+    if getattr(args, "phone", None):
+        extra["phone"] = args.phone
+    visible = getattr(args, "show_password", False)
+    if visible:
+        extra["password"] = ask_password_visibly
+    await client.start(**extra)
+    if visible and os.name == "nt":
+        os.system("cls")            # убираем набранный пароль с экрана
     me = await client.get_me()
     name = " ".join(x for x in [me.first_name, me.last_name] if x) or "без имени"
     log.info("Вход выполнен: %s. Сессия сохранена в %s (не отправляйте эту папку никому).", name, DATA)
@@ -401,22 +500,71 @@ async def cmd_run(args) -> None:
     extra = [w.strip() for w in (args.words or "").split(",") if w.strip()]
     niches = resolve_niches(args.niches, extra)
     state = State(DATA / "state.json").load()
-    client = make_client()
-    await client.connect()
-    try:
-        if not await client.is_user_authorized():
-            sys.exit("Сначала выполните вход: python finder.py login")
-        queries = build_queries(cities, niches, args.max_queries)
-        await discover(client, state, queries, with_accounts=not args.no_accounts)
-        await enrich_pending(client, state, args.max_channels, 0 if args.no_accounts else args.max_accounts)
-        if not args.no_snowball:
-            if await snowball(client, state, niches, args.snowball_limit):
-                await enrich_pending(client, state, args.max_channels, 0)
-    except FloodTooLong as e:
-        log.warning("%s. Прогресс сохранён: запустите команду ещё раз позже.", e)
-    finally:
-        state.save()
-        await client.disconnect()
+    sessions = session_names(getattr(args, "sessions", None))
+    queries = todo_for_run(build_queries(cities, niches), state.queries_done,
+                           args.max_queries or config.SEARCH_QUERIES_PER_RUN)
+    by_country: dict[str, int] = {}
+    for q in queries:
+        name = config.COUNTRIES.get(config.country_of(q[2]), {}).get("name", "?")
+        by_country[name] = by_country.get(name, 0) + 1
+    log.info("Новых запросов на этот запуск: %d (%s)", len(queries),
+             ", ".join(f"{k} — {v}" for k, v in by_country.items()) or "все уже выполнены")
+    used: list[str] = []                       # кто из аккаунтов закончил свою часть: пойдёт в шапку «Избранного»
+    broken: dict[str, Exception] = {}
+    worked = False
+    for n, name in enumerate(sessions, 1):
+        # Аккаунты ищут по очереди, с перерывом. Невыполненные запросы делятся поровну между теми,
+        # кто ещё не искал: что не успел один, достанется следующим.
+        client = make_client(name)
+        try:
+            await client.connect()
+            if not await client.is_user_authorized():
+                log.warning("Вход %s не выполнен (python finder.py login --session %s), пропускаю.", name, name)
+                continue
+            if worked:
+                await client.disconnect()
+                log.info("Перерыв %d мин. перед следующим аккаунтом.", config.ACCOUNT_PAUSE // 60)
+                await sleep(config.ACCOUNT_PAUSE)
+                await client.connect()
+            worked = True
+            todo = [q for q in queries if q[0] not in state.queries_done]
+            share = todo[:math.ceil(len(todo) / (len(sessions) - n + 1))]
+            log.info("Аккаунт %d из %d: %s, запросов на него: %d", n, len(sessions), name, len(share))
+            known = set(state.candidates)
+            try:
+                await discover(client, state, share, with_accounts=not args.no_accounts)
+                mark_owner(state, known, name)
+                await enrich_pending(client, state, args.max_channels,
+                                     0 if args.no_accounts else args.max_accounts, name)
+                if not args.no_snowball:
+                    known = set(state.candidates)
+                    if await snowball(client, state, niches, args.snowball_limit, name):
+                        mark_owner(state, known, name)
+                        await enrich_pending(client, state, args.max_channels, 0, name)
+            finally:
+                mark_owner(state, known, name)
+            used.append(name)
+            (DATA / "last_search.json").write_text(json.dumps({"accounts": used}), encoding="utf-8")
+        except FloodTooLong as e:
+            log.warning("%s. Прогресс сохранён.%s", e,
+                        " Передаю поиск следующему аккаунту." if n < len(sessions) else
+                        " Запустите команду ещё раз позже.")
+        except Exception as e:                 # один сломанный аккаунт не должен отменять поиск остальных
+            broken[name] = e
+            log.warning("Аккаунт %s: поиск не удался (%s: %s). Иду дальше.", name, type(e).__name__, e)
+        finally:
+            state.save()
+            try:
+                await client.disconnect()
+            except Exception as e:
+                log.warning("Аккаунт %s: не удалось отключиться (%s)", name, type(e).__name__)
+    if broken and not used:                    # не сработал никто: это неудача, автопилот повторит
+        raise next(iter(broken.values()))
+    if not worked:
+        sys.exit("Ни один вход не выполнен: python finder.py login")
+    if broken:
+        alerts.notify("Поиск: часть аккаунтов не отработала: "
+                      + ", ".join(f"{n} ({type(e).__name__})" for n, e in broken.items()))
     do_report(state, niches, cities, args)
 
 
@@ -446,7 +594,10 @@ async def cmd_status(_args) -> None:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Поиск ликвидных заведений в Telegram (только чтение)")
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("login", help="войти в Telegram (один раз)")
+    lg = sub.add_parser("login", help="войти в Telegram (один раз на аккаунт)")
+    lg.add_argument("--session", default="leadfinder", help="имя входа; для дополнительных аккаунтов своё, например acc2")
+    lg.add_argument("--phone", default=None, help="номер телефона аккаунта, чтобы не набирать его вручную")
+    lg.add_argument("--show-password", action="store_true", help="показывать пароль при вводе")
     sub.add_parser("status", help="сколько найдено и проверено")
 
     def common(sp):
@@ -460,7 +611,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     r = sub.add_parser("run", help="поиск, проверка и отчёт")
     common(r)
-    r.add_argument("--max-queries", type=int, default=None, help="ограничить число поисковых запросов")
+    r.add_argument("--sessions", default="leadfinder",
+                   help="аккаунты через запятую, по очереди, например leadfinder,acc2,acc3")
+    r.add_argument("--max-queries", type=int, default=None,
+                   help=f"сколько новых запросов за запуск (по умолчанию {config.SEARCH_QUERIES_PER_RUN})")
     r.add_argument("--max-channels", type=int, default=1500, help="сколько каналов проверить за запуск")
     r.add_argument("--max-accounts", type=int, default=150, help="сколько личных аккаунтов проверить")
     r.add_argument("--no-accounts", action="store_true", help="не искать личные аккаунты заведений")
@@ -476,7 +630,11 @@ def main(argv: list[str] | None = None) -> None:
     setup_logging()
     handler = {"login": cmd_login, "run": cmd_run, "report": cmd_report, "status": cmd_status}[args.cmd]
     try:
-        asyncio.run(handler(args))
+        if args.cmd == "run":
+            with alerts.watch("Поиск", DATA):
+                asyncio.run(handler(args))
+        else:
+            asyncio.run(handler(args))
     except KeyboardInterrupt:
         log.info("Остановлено. Прогресс сохранён, запустите команду снова, чтобы продолжить.")
 
