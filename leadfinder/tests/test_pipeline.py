@@ -222,7 +222,15 @@ class ReadOnlyTests(unittest.TestCase):
         for f in base.glob("*.py"):
             src = f.read_text(encoding="utf-8")
             # Писать умеет только outreach.py, и только простым send_message (приветствие).
-            allowed = {"send_message"} if f.name == "outreach.py" else set()
+            # ImportContactsRequest: только чтобы найти человека по номеру телефона, когда у заведения нет юзера.
+            allowed = {"send_message", "ImportContactsRequest"} if f.name == "outreach.py" else set()
+            if f.name == "alerts.py":            # только уведомления самому себе, в «Избранное»
+                self.assertEqual(src.count("send_message"), src.count('send_message("me",'))
+                allowed = {"send_message"}
+            if f.name == "followup.py":          # напоминание: одно отложенное сообщение, и только так
+                self.assertEqual(src.count("send_message("), 1)
+                self.assertIn('send_message(p["entity"], p["text"])', src)
+                allowed = {"send_message"}
             for token in forbidden:
                 if token in allowed:
                     continue

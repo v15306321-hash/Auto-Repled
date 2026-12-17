@@ -36,18 +36,18 @@ class CategoryTests(unittest.TestCase):
         self.assertEqual(self.cat("Привет", "новости"), "restaurant")
 
     def test_windows_follow_the_rules(self):
-        self.assertEqual(rules.WINDOWS["coffee"], (9, 11))
+        self.assertEqual(rules.WINDOWS["coffee"], (17, 19))
         self.assertEqual(rules.WINDOWS["asian"], (9, 11))
         self.assertEqual(rules.WINDOWS["national"], (12, 14))
-        self.assertEqual(rules.WINDOWS["bar"], (12, 14))
-        self.assertEqual(rules.WINDOWS["restaurant"], (17, 19))
+        self.assertEqual(rules.WINDOWS["bar"], (9, 11))
+        self.assertEqual(rules.WINDOWS["restaurant"], (12, 14))
 
     def test_in_window_and_next_start(self):
         t = datetime(2026, 12, 14, 12, 30, tzinfo=TZ)
         self.assertTrue(rules.in_window("national", t))
         self.assertFalse(rules.in_window("coffee", t))
-        self.assertEqual(rules.next_window_start("coffee", t), datetime(2026, 12, 15, 9, 0, tzinfo=TZ))
-        self.assertEqual(rules.next_window_start("restaurant", t), datetime(2026, 12, 14, 17, 0, tzinfo=TZ))
+        self.assertEqual(rules.next_window_start("coffee", t), datetime(2026, 12, 14, 17, 0, tzinfo=TZ))
+        self.assertEqual(rules.next_window_start("bar", t), datetime(2026, 12, 15, 9, 0, tzinfo=TZ))
 
 
 class LanguageTests(unittest.TestCase):
@@ -151,7 +151,8 @@ class PlanTests(unittest.TestCase):
         self.by_id = {i["id"]: i for i in self.items}
 
     def test_who_gets_a_greeting(self):
-        self.assertEqual(set(self.by_id), {"plov_admin", "uz_admin", "coffee_admin", "cafe_info_tk"})
+        self.assertEqual(set(self.by_id), {"plov_admin", "coffee_admin", "cafe_info_tk"})
+        self.assertEqual(self.stats["not_russian"], 1)       # узбекоязычным не пишем
         self.assertEqual(self.stats["no_contact"], 1)         # канал без контакта
         self.assertNotIn("site_admin", self.by_id)            # у заведения есть сайт
 
@@ -159,7 +160,6 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(self.by_id["plov_admin"]["category"], "national")
         self.assertEqual(self.by_id["plov_admin"]["lang"], "ru")
         self.assertIn("@plov_admin", self.by_id["plov_admin"]["context"])
-        self.assertEqual(self.by_id["uz_admin"]["lang"], "uz")
         self.assertEqual(self.by_id["coffee_admin"]["category"], "coffee")
 
     def test_already_greeted_and_skip_list_are_excluded(self):
@@ -170,9 +170,8 @@ class PlanTests(unittest.TestCase):
     def test_decorate_adds_example_inside_the_window(self):
         rows = outreach.decorate(self.items, {"ru": 0, "uz": 0})
         by = {r["id"]: r for r in rows}
-        self.assertEqual(by["uz_admin"]["example"], "Assalomu alaykum")
         self.assertEqual(by["plov_admin"]["window"], "12:00–14:00")
-        self.assertEqual(by["coffee_admin"]["window"], "09:00–11:00")
+        self.assertEqual(by["coffee_admin"]["window"], "17:00–19:00")
 
 
 # ---------------------------------------------------------------- отправка
@@ -212,7 +211,9 @@ class FakeTelegram:
             raise ValueError("нет такого")
         return self.people[name]
 
-    async def get_messages(self, entity, limit=1):
+    async def get_messages(self, entity, limit=1, scheduled=False):
+        if scheduled:
+            return []
         return ["старое сообщение"] if entity.first_name in self.history else []
 
     async def send_message(self, entity, text):
@@ -252,7 +253,7 @@ class SendTests(unittest.TestCase):
         plan = [item("resto", "restaurant"), item("plov", "national"), item("coffee", "coffee"),
                 item("bar", "bar"), item("uz", "restaurant", lang="uz")]
         self.run_loop(plan, tg)
-        windows = {"coffee": (9, 11), "plov": (12, 14), "bar": (12, 14), "resto": (17, 19), "uz": (17, 19)}
+        windows = {"coffee": (17, 19), "plov": (12, 14), "bar": (9, 11), "resto": (12, 14), "uz": (12, 14)}
         self.assertEqual({n for n, _, _ in tg.sent}, set(people))
         for name, text, at in tg.sent:
             lo, hi = windows[name]
@@ -262,9 +263,9 @@ class SendTests(unittest.TestCase):
             else:
                 self.assertTrue(rules.greeting_valid(text, at.hour), f"{text} в {at.hour} ч")
         order = [n for n, _, _ in tg.sent]
-        self.assertEqual(order[0], "coffee")                    # утро
-        self.assertEqual(set(order[1:3]), {"plov", "bar"})      # обед
-        self.assertEqual(set(order[3:]), {"resto", "uz"})       # вечер
+        self.assertEqual(order[0], "bar")                       # утро
+        self.assertEqual(set(order[1:4]), {"plov", "resto", "uz"})  # обед
+        self.assertEqual(order[4:], ["coffee"])                 # вечер
         self.assertEqual(len(self.st.sent), 5)
 
     def test_greetings_rotate_instead_of_repeating(self):
