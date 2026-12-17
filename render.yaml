@@ -24,7 +24,11 @@ services:
       - key: DEEPSEEK_MODEL
         value: deepseek-chat
       - key: LEAD_FOLLOWUP_HOURS
-        value: "30"
+        value: "0"        # напоминает followup.py с ноутбука; 30 вернёт напоминание самого бота
+      - key: ADMIN_ID
+        sync: false
+      - key: OWNER_IDS
+        sync: false
       - key: PORTFOLIO_INFO
         value: ""
       - key: USD_TO_UZS
