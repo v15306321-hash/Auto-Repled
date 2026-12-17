@@ -1132,8 +1132,23 @@ def button_conf(key: str) -> dict:
     return conf if isinstance(conf, dict) else {}
 
 
+def with_emoji(text: str, emoji: str) -> str:
+    """Ставит смайлик в начало текста кнопки, заменяя прежний (первое «слово» без букв и цифр)."""
+    head, sep, rest = text.partition(" ")
+    if sep and not any(ch.isalnum() for ch in head):
+        return f"{emoji} {rest}"
+    return f"{emoji} {text}"
+
+
+def valid_emoji(text: str) -> bool:
+    """Один смайлик (или короткая связка): без букв, цифр и пробелов."""
+    return 0 < len(text) <= 16 and not any(ch.isalnum() or ch.isspace() for ch in text)
+
+
 def button_text(lang: str, key: str) -> str:
-    return (button_conf(key).get("text") or {}).get(lang) or default_text(lang, key)
+    conf = button_conf(key)
+    text = (conf.get("text") or {}).get(lang) or default_text(lang, key)
+    return with_emoji(text, conf["emoji"]) if conf.get("emoji") else text
 
 
 def button_style(key: str) -> str:
@@ -1552,7 +1567,7 @@ def ai_screen():
 
 # ---------------- редактор кнопок меню клиента
 
-BUTTON_ACTIONS = {"bt", "be", "bs", "bh", "br", "btx", "bo", "bu", "bor", "brs", "brsy"}
+BUTTON_ACTIONS = {"bt", "be", "bs", "bh", "br", "btx", "bem", "bo", "bu", "bor", "brs", "brsy"}
 
 
 def buttons_screen():
@@ -1572,6 +1587,7 @@ def button_screen(key: str):
     lines = [f"🎨 <b>{html.escape(EDITABLE[key][0])}</b>",
              f"Цвет: {STYLE_DOT[button_style(key)]} {STYLE_RU[button_style(key)]}",
              "Сейчас: " + ("🙈 скрыта, клиенты её не видят" if conf.get("hidden") else "👁 показана"),
+             "Смайлик для всех языков: " + (f"{conf['emoji']} (ваш)" if conf.get("emoji") else "как в тексте"),
              "", "Текст на языках (✏️ — изменён вами):"]
     for lang, (flag, _name) in tx.LANGS.items():
         lines.append(f"{flag} {html.escape(button_text(lang, key))}{' ✏️' if lang in own else ''}")
@@ -1581,6 +1597,7 @@ def button_screen(key: str):
     return "\n".join(lines), kb(
         [btn("🔵 Синий", f"a:bs:{key}:primary", BLUE), btn("🟢 Зелёный", f"a:bs:{key}:success", GREEN)],
         [btn("🔴 Красный", f"a:bs:{key}:danger", RED), btn("⚪ Обычный", f"a:bs:{key}:none")],
+        [btn("😀 Смайлик для всех языков", f"a:bem:{key}", BLUE)],
         langs[:4], langs[4:], [hide], [btn("↩️ Вернуть как было", f"a:br:{key}")],
         [btn("⬅️ Все кнопки", "a:bt")])
 
@@ -1626,6 +1643,13 @@ async def on_button_editor(cb: CallbackQuery, msg: Message | None, action: str, 
             ADMIN_ID, f"Пришлите новый текст кнопки «{button_text('ru', key)}» для языка {tx.LANGS[lang][1]} "
                       f"(можно со смайликом в начале). Сейчас: {button_text(lang, key)}\n"
                       "«-» — вернуть текст по умолчанию. Отмена: /admin")
+        return
+    elif action == "bem":
+        admin_input[ADMIN_ID] = f"emo:{key}"
+        await cb.answer()
+        await bot.send_message(
+            ADMIN_ID, f"Пришлите один смайлик для кнопки «{button_text('ru', key)}». Он встанет вместо "
+                      "прежнего сразу на всех 7 языках.\n«-» — вернуть смайлики как в тексте. Отмена: /admin")
         return
     elif action in ("bo", "bu", "bor"):
         if action == "bu" and key in MENU_KEYS:
@@ -1754,6 +1778,22 @@ async def on_admin_message(message: Message) -> None:
     """Админ пишет боту: ввод реквизитов/контакта, ответ посетителю (reply на его сообщение) или подсказка."""
     mode = admin_input.pop(ADMIN_ID, None)
     text = (message.text or "").strip()
+    if mode and mode.startswith("emo:") and text:
+        key = mode[4:]
+        if text == "-":
+            button_conf(key).pop("emoji", None)
+            note = "Вернул смайлики как в тексте."
+        elif not valid_emoji(text):
+            admin_input[ADMIN_ID] = mode
+            await message.answer("Нужен только смайлик, без букв, цифр и пробелов. Пришлите ещё раз. Отмена: /admin")
+            return
+        else:
+            memory["buttons"].setdefault(key, {})["emoji"] = text
+            note = f"✅ Смайлик {text} стоит на кнопке на всех языках."
+        await save_memory()
+        await message.answer(note)
+        await show(None, ADMIN_ID, *button_screen(key), edit=False)
+        return
     if mode and mode.startswith("btn:") and text:
         _, key, lang = mode.split(":")
         if text == "-":
