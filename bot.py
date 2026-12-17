@@ -1017,6 +1017,66 @@ async def ask_claude(msgs, system_prompt: str) -> str | None:
     return answer
 
 
+async def ai_short(system_prompt: str, prompt: str) -> str | None:
+    """Короткий служебный запрос к нейросети (перевод кнопок), без проверок для переписки с клиентом."""
+    msgs = [{"role": "user", "content": prompt}]
+    if openai_client is not None:
+        for model in list(openai_models):
+            try:
+                resp = await asyncio.wait_for(openai_client.chat.completions.create(
+                    model=model, max_tokens=MAX_TOKENS,
+                    messages=[{"role": "system", "content": system_prompt}, *msgs]), timeout=60)
+            except (openai.APIError, asyncio.TimeoutError) as e:
+                logging.warning("Служебный запрос: модель %s не ответила (%s)", model, type(e).__name__)
+                continue
+            answer = (resp.choices[0].message.content or "").strip()
+            if answer:
+                return answer
+        return None
+    try:
+        resp = await asyncio.wait_for(claude.messages.create(
+            model=CLAUDE_MODEL, max_tokens=MAX_TOKENS, output_config={"effort": "low"},
+            system=system_prompt, messages=msgs), timeout=60)
+    except (anthropic.APIError, asyncio.TimeoutError) as e:
+        logging.warning("Служебный запрос к Claude не прошёл (%s)", type(e).__name__)
+        return None
+    return "".join(b.text for b in resp.content if b.type == "text").strip() or None
+
+
+TRANSLATE_TO = {"uz": "узбекский (латиница)", "kk": "казахский", "ky": "кыргызский",
+                "hy": "армянский", "ka": "грузинский", "ro": "румынский (как говорят в Молдове)"}
+
+
+async def translate_button(text: str, key: str) -> dict[str, str]:
+    """Переводит русский текст кнопки на остальные языки. Возвращает только удачные переводы."""
+    now = {lang: strip_emoji(default_text(lang, key)) for lang in tx.LANGS}
+    prompt = (f"Кнопка в меню Telegram-бота студии, которая делает сайты и Telegram-ботов. "
+              f"Назначение кнопки: {EDITABLE[key][0]}.\n"
+              f"Новый текст кнопки на русском: {text}\n"
+              f"Так эта кнопка подписана по умолчанию на всех языках (для стиля): "
+              f"{json.dumps(now, ensure_ascii=False)}\n\n"
+              "Переведи новый текст на языки: "
+              + ", ".join(f"{code} — {name}" for code, name in TRANSLATE_TO.items())
+              + ". Пиши естественно и коротко, как подпись на кнопке (до 40 знаков), без смайликов и кавычек. "
+              "Ответь только JSON-объектом вида {\"uz\": \"...\", ...} с этими шестью ключами.")
+    answer = await ai_short("Ты переводчик интерфейса мобильных приложений. Отвечаешь только JSON.", prompt)
+    found = re.search(r"\{.*\}", answer or "", re.S)
+    try:
+        data = json.loads(found.group(0)) if found else {}
+    except ValueError:
+        data = {}
+    out = {}
+    for lang in TRANSLATE_TO:
+        value = data.get(lang) if isinstance(data, dict) else None
+        if isinstance(value, str):
+            value = " ".join(value.split()).strip("\"'«»“” ")
+            if 0 < len(value) <= 60 and "\n" not in value:
+                out[lang] = value
+    if len(out) < len(TRANSLATE_TO):
+        logging.warning("Перевод кнопки %s: нет %s", key, ", ".join(sorted(set(TRANSLATE_TO) - set(out))))
+    return out
+
+
 def merge(msgs):
     """Склеивает подряд идущие реплики одной роли (клиент мог написать 3 сообщения подряд)."""
     out = []
@@ -1621,7 +1681,7 @@ def ai_screen():
 
 # ---------------- редактор кнопок меню клиента
 
-BUTTON_ACTIONS = {"bt", "be", "bs", "bh", "br", "btx", "bem", "bo", "bu", "bor", "brs", "brsy"}
+BUTTON_ACTIONS = {"bt", "be", "bs", "bh", "br", "btx", "bta", "bem", "bo", "bu", "bor", "brs", "brsy"}
 
 
 def buttons_screen():
@@ -1652,6 +1712,7 @@ def button_screen(key: str):
     return "\n".join(lines), kb(
         [btn("🔵 Синий", f"a:bs:{key}:primary", BLUE), btn("🟢 Зелёный", f"a:bs:{key}:success", GREEN)],
         [btn("🔴 Красный", f"a:bs:{key}:danger", RED), btn("⚪ Обычный", f"a:bs:{key}:none")],
+        [btn("🌐 Текст на всех языках (автоперевод)", f"a:bta:{key}", GREEN)],
         [btn("😀 Смайлик для всех языков", f"a:bem:{key}", BLUE)],
         langs[:4], langs[4:], [hide], [btn("↩️ Вернуть как было", f"a:br:{key}")],
         [btn("⬅️ Все кнопки", "a:bt")])
@@ -1698,6 +1759,14 @@ async def on_button_editor(cb: CallbackQuery, msg: Message | None, action: str, 
             ADMIN_ID, f"Пришлите новый текст кнопки «{button_text('ru', key)}» для языка {tx.LANGS[lang][1]} "
                       f"(можно со смайликом в начале). Сейчас: {button_text(lang, key)}\n"
                       "«-» — вернуть текст по умолчанию. Отмена: /admin")
+        return
+    elif action == "bta":
+        admin_input[ADMIN_ID] = f"bta:{key}"
+        await cb.answer()
+        await bot.send_message(
+            ADMIN_ID, f"Пришлите новый текст кнопки на русском (можно со смайликом в начале). Сейчас: "
+                      f"{button_text('ru', key)}\nБот сам переведёт его на остальные 6 языков и поставит везде.\n"
+                      "«-» — вернуть тексты по умолчанию на всех языках. Отмена: /admin")
         return
     elif action == "bem":
         admin_input[ADMIN_ID] = f"emo:{key}"
@@ -1854,6 +1923,36 @@ async def on_admin_message(message: Message) -> None:
             else:
                 conf.pop("emoji_id", None)
                 note = f"✅ Смайлик {text} стоит на кнопке на всех языках."
+        await save_memory()
+        await message.answer(note)
+        await show(None, ADMIN_ID, *button_screen(key), edit=False)
+        return
+    if mode and mode.startswith("bta:") and text:
+        key = mode[4:]
+        if text == "-":
+            button_conf(key).pop("text", None)
+            note = "Вернул тексты по умолчанию на всех языках."
+        elif "\n" in text or len(text) > 60:
+            admin_input[ADMIN_ID] = mode
+            await message.answer("Текст кнопки — одна строка до 60 знаков. Пришлите ещё раз. Отмена: /admin")
+            return
+        else:
+            head, sep, rest = text.partition(" ")
+            emoji = head if sep and rest.strip() and not any(ch.isalnum() for ch in head) else ""
+            body = rest.strip() if emoji else text
+            await message.answer("⏳ Перевожу на остальные языки…")
+            done = await translate_button(body, key)
+            conf = memory["buttons"].setdefault(key, {})
+            own = conf.setdefault("text", {})
+            own["ru"] = text
+            for lang, value in done.items():
+                own[lang] = f"{emoji} {value}" if emoji else value
+            missed = [tx.LANGS[lang][1] for lang in TRANSLATE_TO if lang not in done]
+            note = "✅ Текст стоит на всех языках:\n" + "\n".join(
+                f"{tx.LANGS[lang][0]} {button_text(lang, key)}" for lang in tx.LANGS)
+            if missed:
+                note += ("\n\n⚠️ Не удалось перевести: " + ", ".join(missed) + ". Там остался прежний текст — "
+                         "попробуйте ещё раз или поправьте вручную кнопкой ✏️ с флагом.")
         await save_memory()
         await message.answer(note)
         await show(None, ADMIN_ID, *button_screen(key), edit=False)
