@@ -9,7 +9,8 @@ import time
 from pathlib import Path
 
 from aiohttp import web
-from aiogram.types import BufferedInputFile, InlineKeyboardButton, WebAppInfo
+from aiogram.types import (BotCommandScopeChat, BufferedInputFile, InlineKeyboardButton,
+                           MenuButtonWebApp, WebAppInfo)
 from aiogram.utils.web_app import safe_parse_webapp_init_data
 
 import bot_texts as tx
@@ -28,6 +29,34 @@ SECRETS = ("TG_API_ID", "TG_API_HASH", "LF_SESSION")
 
 def button(url, label="Открыть Mini App", view=""):
     return InlineKeyboardButton(text=label, web_app=WebAppInfo(url=url.rstrip("/") + "/mini" + view))
+
+
+async def setup_telegram(bot, base_url, admin):
+    """Configure the private-chat entry point and verify Telegram's saved settings."""
+    url = base_url.rstrip("/") + "/mini"
+    menu = MenuButtonWebApp(text="Mini App", web_app=WebAppInfo(url=url))
+
+    async def ensure_menu(chat_id=None):
+        current = await bot.get_chat_menu_button(chat_id=chat_id)
+        if chat_id is not None and current.type == "default":
+            return True  # This chat inherits the verified global button.
+        if not isinstance(current, MenuButtonWebApp) or current.web_app.url != url:
+            await bot.set_chat_menu_button(chat_id=chat_id, menu_button=menu)
+            current = await bot.get_chat_menu_button(chat_id=chat_id)
+        return isinstance(current, MenuButtonWebApp) and current.web_app.url == url
+
+    menu_ok = await ensure_menu()
+    profile = await bot.get_me()
+    webhook = await bot.get_webhook_info()
+    commands = {cmd.command for cmd in await bot.get_my_commands()}
+    logging.info("MiniApp @%s menu=%s webhook=%s pending=%d /mini=%s main_app=%s",
+                 profile.username, menu_ok, webhook.url == base_url.rstrip("/") + "/webhook",
+                 webhook.pending_update_count, "mini" in commands, bool(profile.has_main_web_app))
+    if admin:
+        owner_menu = await ensure_menu(admin)
+        owner_commands = await bot.get_my_commands(scope=BotCommandScopeChat(chat_id=admin))
+        logging.info("MiniApp owner menu=%s /mini=%s", menu_ok and owner_menu,
+                     any(cmd.command == "mini" for cmd in owner_commands))
 
 
 TERMS = pricing.TERMS

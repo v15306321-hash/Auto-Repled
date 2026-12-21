@@ -2130,10 +2130,15 @@ async def on_startup():
         except asyncio.TimeoutError:
             logging.warning("Проверка списка моделей не уложилась в 20 секунд, пропускаю")
     await bot.set_webhook(
-        f"{BASE_URL}/webhook",
+        BASE_URL.rstrip("/") + "/webhook",
         secret_token=WEBHOOK_SECRET,
         allowed_updates=dp.resolve_used_update_types(),
     )
+    try:
+        await asyncio.wait_for(mini.setup_telegram(bot, BASE_URL, ADMIN_ID), timeout=15)
+    except Exception as exc:
+        # The inline Web App buttons still work if the Bot API menu call fails.
+        logging.warning("MiniApp menu setup failed (%s)", type(exc).__name__)
 
 
 async def health(_: web.Request) -> web.Response:

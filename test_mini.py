@@ -11,6 +11,9 @@ from urllib.parse import urlencode
 from aiohttp import web
 from aiohttp.test_utils import AioHTTPTestCase
 
+from aiogram.types import (BotCommand, MenuButtonCommands, MenuButtonDefault, MenuButtonWebApp,
+                           User, WebAppInfo, WebhookInfo)
+
 import mini
 import pricing
 from decimal import Decimal
@@ -46,6 +49,28 @@ class TestMini(AioHTTPTestCase):
 
     async def post(self, uid, action, **data):
         return await self.client.post("/mini/api", headers=signed(uid), json=dict(action=action, **data))
+
+    async def test_chat_menu(self):
+        bot = AsyncMock()
+        base = "https://example.org"
+        menu = MenuButtonWebApp(text="Mini App", web_app=WebAppInfo(url=base + "/mini"))
+        bot.get_me.return_value = User(id=100, is_bot=True, first_name="Test", username="example_bot")
+        bot.get_webhook_info.return_value = WebhookInfo(
+            url=base + "/webhook", has_custom_certificate=False, pending_update_count=0)
+        bot.get_my_commands.return_value = [BotCommand(command="mini", description="Mini App")]
+        bot.get_chat_menu_button.side_effect = [MenuButtonCommands(), menu, MenuButtonDefault()]
+        with self.assertLogs(level="INFO") as logs:
+            await mini.setup_telegram(bot, base + "/", OWNER)
+        bot.set_chat_menu_button.assert_awaited_once_with(chat_id=None, menu_button=menu)
+        self.assertIn("menu=True webhook=True pending=0 /mini=True", logs.output[0])
+        self.assertIn("owner menu=True /mini=True", logs.output[1])
+        bot.set_chat_menu_button.reset_mock()
+        bot.get_chat_menu_button.side_effect = [menu, MenuButtonDefault()]
+        await mini.setup_telegram(bot, base, OWNER)
+        bot.set_chat_menu_button.assert_not_awaited()
+        bot.get_chat_menu_button.side_effect = [menu, MenuButtonCommands(), menu]
+        await mini.setup_telegram(bot, base, OWNER)
+        bot.set_chat_menu_button.assert_awaited_once_with(chat_id=OWNER, menu_button=menu)
 
     async def test_access(self):
         self.assertEqual((await self.client.get("/mini")).status, 200)
