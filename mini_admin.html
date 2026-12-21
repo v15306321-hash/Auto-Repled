@@ -1,0 +1,32 @@
+<section id="dashboard" hidden>
+<h1>Обзор</h1>
+<div class="row line"><span>Автоответчик</span><span class="live" id="live"></span></div>
+<div class="count" id="periods"></div>
+<div id="metrics"></div>
+<h2>Требуют внимания</h2>
+<div id="inbox"></div>
+<div class="trend"><div class="row"><strong>Новые заявки</strong><small>Последние 7 дней</small></div><div id="chart"></div></div>
+<h2>Инструменты</h2>
+<div id="tools"></div>
+</section>
+<section id="orders" hidden>
+<h1>Заявки и чеки</h1><p class="intro">Последние 10 заявок из меню студии</p>
+<div id="queue"></div>
+<div id="requests"></div>
+</section>
+<section id="settings" hidden>
+<h1>Управление ботом</h1>
+<p class="intro">Откройте нужный раздел в чате, чтобы изменить настройки.</p>
+<div id="controls"></div>
+</section>
+<section id="find" hidden>
+<div class="hero"><div><span class="eyebrow">LeadFinder</span><h1>Поиск<br>клиентов</h1></div><img src="/mini/assets/compass.png" alt=""></div>
+<p class="intro">Найдите активные каналы бизнеса без сайта и бота.</p>
+<h2>Параметры поиска</h2>
+<div id="filters"></div>
+<h2>Число запросов</h2><div class="count" id="limits"></div>
+<div class="note"><svg class="icon"><use href="#info"/></svg><span id="depth"></span></div>
+<button class="primary" id="run"></button>
+<button class="aux" data-go="results">Последние результаты<svg class="icon" aria-hidden="true"><use href="#forward"/></svg></button>
+</section>
+<section id="results" hidden><button class="aux" data-go="find"><svg class="icon" aria-hidden="true"><use href="#back"/></svg>Параметры поиска</button><h1>Результаты</h1><div id="report" aria-live="polite"></div><button class="primary" id="again"></button><div id="leads"></div></section>
