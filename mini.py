@@ -37,13 +37,27 @@ async def setup_telegram(bot, base_url, admin):
     menu = MenuButtonWebApp(text="Mini App", web_app=WebAppInfo(url=url))
 
     async def ensure_menu(chat_id=None):
+        scope = "owner" if chat_id is not None else "global"
         current = await bot.get_chat_menu_button(chat_id=chat_id)
         if chat_id is not None and current.type == "default":
-            return True  # This chat inherits the verified global button.
-        if not isinstance(current, MenuButtonWebApp) or current.web_app.url != url:
-            await bot.set_chat_menu_button(chat_id=chat_id, menu_button=menu)
+            return True  # This chat inherits the global button.
+
+        def matches(button):
+            return button.type == "web_app" and button.web_app is not None and button.web_app.url == url
+
+        if matches(current):
+            return True
+        accepted = await bot.set_chat_menu_button(chat_id=chat_id, menu_button=menu)
+        # Telegram can return the old menu immediately after accepting a change.
+        for delay in (0, 1, 3):
+            if delay:
+                await asyncio.sleep(delay)
             current = await bot.get_chat_menu_button(chat_id=chat_id)
-        return isinstance(current, MenuButtonWebApp) and current.web_app.url == url
+            if matches(current):
+                return True
+        logging.warning("MiniApp %s accepted=%s returned=%s url_matches=%s", scope, accepted,
+                        current.type, getattr(current.web_app, "url", None) == url)
+        return False
 
     menu_ok = await ensure_menu()
     profile = await bot.get_me()

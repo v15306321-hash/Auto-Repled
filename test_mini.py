@@ -72,6 +72,15 @@ class TestMini(AioHTTPTestCase):
         await mini.setup_telegram(bot, base, OWNER)
         bot.set_chat_menu_button.assert_awaited_once_with(chat_id=OWNER, menu_button=menu)
 
+        bot.set_chat_menu_button.reset_mock()
+        bot.get_chat_menu_button.side_effect = [MenuButtonCommands(), MenuButtonCommands(), menu]
+        with patch("mini.asyncio.sleep", new_callable=AsyncMock) as delay:
+            with self.assertLogs(level="INFO") as logs:
+                await mini.setup_telegram(bot, base, None)
+            delay.assert_awaited_once_with(1)
+        self.assertIn("menu=True", logs.output[0])
+        bot.set_chat_menu_button.assert_awaited_once_with(chat_id=None, menu_button=menu)
+
     async def test_access(self):
         self.assertEqual((await self.client.get("/mini")).status, 200)
         for headers in ({}, signed(OWNER, 4000), {"X-Telegram-Init-Data": "invalid"}):
