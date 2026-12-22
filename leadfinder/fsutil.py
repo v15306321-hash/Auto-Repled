@@ -19,6 +19,9 @@ def write_text_atomic(path: Path, text: str) -> None:
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(text, encoding="utf-8")
     replace_retrying(tmp, path)
+    if os.getenv("LF_EPOCH"):
+        from cloud_store import checkpoint
+        checkpoint(path)
 
 
 def replace_retrying(src: Path, dst: Path, attempts: int = 20, pause: float = 0.5) -> None:

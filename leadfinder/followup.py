@@ -266,6 +266,8 @@ async def process(client, dialogs: list, records: dict, extra_ids: set[int], dat
                 info["status"] = "replied"
                 log.info("Клиент ответил, напоминание не нужно: %s", p["venue"])
             else:
+                from cloud_guard import reserve
+                reserve("followup", p["uid"], p["sample_at"])
                 await client.send_message(p["entity"], p["text"])
                 info.update(status="done", sent_at=clock().isoformat(), text=p["text"])
                 log.info("Напоминание отправлено: %s", p["venue"])

@@ -415,6 +415,8 @@ async def deliver(client, item: dict, st: OutreachState, now: datetime,
             text, counters["uz"] = rules.next_uz_greeting(counters["uz"])
         else:
             text, counters["ru"] = rules.next_greeting(counters["ru"], rules.local_hour(at or now, item.get("country")))
+        from cloud_guard import reserve
+        reserve("greeting", getattr(entity, "id", chosen))
         if at:
             await client.send_message(entity, text, schedule=at)
         else:

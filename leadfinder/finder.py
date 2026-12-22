@@ -77,12 +77,25 @@ class State:
 
     def load(self) -> "State":
         if self.path.exists():
+            if os.getenv("LF_EPOCH"):
+                import cloud_state
+                return cloud_state.load(self)
             raw = json.loads(self.path.read_text(encoding="utf-8"))
             self.queries_done = set(raw.get("queries_done", []))
             self.candidates = raw.get("candidates", {})
         return self
 
-    def save(self) -> None:
+    def save(self, force=False) -> None:
+        if os.getenv("LF_EPOCH"):
+            import cloud_state, cloud_store, time
+            if not force and time.monotonic() - getattr(self, "_saved", -1000) < 900:
+                return
+            tmp = self.path.with_suffix(".tmp")
+            cloud_state.write(self, tmp)
+            fsutil.replace_retrying(tmp, self.path)
+            cloud_store.checkpoint(self.path)
+            self._saved = time.monotonic()
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(
@@ -544,7 +557,7 @@ async def cmd_run(args) -> None:
             finally:
                 mark_owner(state, known, name)
             used.append(name)
-            (DATA / "last_search.json").write_text(json.dumps({"accounts": used}), encoding="utf-8")
+            fsutil.write_text_atomic(DATA / "last_search.json", json.dumps({"accounts": used}))
         except FloodTooLong as e:
             log.warning("%s. Прогресс сохранён.%s", e,
                         " Передаю поиск следующему аккаунту." if n < len(sessions) else
@@ -553,7 +566,7 @@ async def cmd_run(args) -> None:
             broken[name] = e
             log.warning("Аккаунт %s: поиск не удался (%s: %s). Иду дальше.", name, type(e).__name__, e)
         finally:
-            state.save()
+            state.save(force=True)
             try:
                 await client.disconnect()
             except Exception as e:

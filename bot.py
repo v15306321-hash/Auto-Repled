@@ -2184,6 +2184,9 @@ def main():
     dp.shutdown.register(on_shutdown)
     app = web.Application()
     app.cleanup_ctx.append(pricing.rate_updates)
+    if os.getenv("LF_MODE") in ("verify", "live"):
+        import cloud_supervisor
+        app.cleanup_ctx.append(cloud_supervisor.lifecycle)
     mini.register(app, search, BOT_TOKEN, mini_order,
                   mini_dashboard, mini_public, mini_open_screen, user_lang)
     app.router.add_get("/", health)  # для пинга Render

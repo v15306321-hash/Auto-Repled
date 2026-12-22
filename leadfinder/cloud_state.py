@@ -1,0 +1,66 @@
+"""Bound the resident size of channel messages in cloud subprocesses."""
+import json
+import tempfile
+import ijson
+from decimal import Decimal
+
+def native(x):
+    if isinstance(x,Decimal):
+        return float(x)
+    if isinstance(x,list):
+        return [native(v) for v in x]
+    if isinstance(x,dict):
+        return {k:native(v) for k,v in x.items()}
+    return x
+
+class Candidate(dict):
+    def __init__(self, record, file):
+        self.file=file
+        self.offset=None
+        if "msgs" in record:
+            self["msgs"]=record.pop("msgs")
+        super().__init__(record)
+
+    def __setitem__(self,key,value):
+        if key!="msgs":
+            return super().__setitem__(key,value)
+        buf=json.dumps(value,ensure_ascii=False).encode()
+        self.file.seek(0,2)
+        self.offset=(self.file.tell(),len(buf))
+        self.file.write(buf)
+
+    def get(self,key,default=None):
+        if key!="msgs" or self.offset is None:
+            return super().get(key,default)
+        start,size=self.offset
+        self.file.seek(start)
+        return json.loads(self.file.read(size))
+
+    def materialize(self):
+        row=dict(self)
+        if self.offset is not None:
+            row["msgs"]=self.get("msgs")
+        return row
+
+def load(state):
+    state.spool=tempfile.TemporaryFile()
+    with state.path.open("rb") as f:
+        state.queries_done=set(ijson.items(f,"queries_done.item"))
+        f.seek(0)
+        for key,row in ijson.kvitems(f,"candidates"):
+            state.candidates[key]=Candidate(native(row),state.spool)
+    return state
+
+def write(state,path):
+    with path.open("w",encoding="utf8") as f:
+        f.write('{"queries_done":')
+        json.dump(sorted(state.queries_done),f,ensure_ascii=False)
+        f.write(',"candidates":{')
+        for index,(key,row) in enumerate(state.candidates.items()):
+            if index:
+                f.write(",")
+            f.write(json.dumps(key)+":")
+            record=row.materialize() if isinstance(row,Candidate) else row
+            f.write(json.dumps(record,ensure_ascii=False))
+        f.write("}}")
+

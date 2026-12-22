@@ -177,6 +177,8 @@ async def organize(account: str, apply: bool) -> None:
 
 async def run(args) -> None:
     while True:
+        from cloud_guard import guard
+        guard()
         for account in finder.session_names(args.accounts):
             try:
                 await asyncio.wait_for(organize(account, args.apply), ACCOUNT_TIMEOUT)

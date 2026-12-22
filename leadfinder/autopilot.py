@@ -326,6 +326,9 @@ class Autopilot:
                 return "done-external:" + key
             # список и приветствия выполняем всё равно: вручную мог быть только пробный показ без отправки,
             # а обработанных клиентов эти шаги пропускают и дневной лимит учитывают
+        if os.getenv("LF_EPOCH"):
+            from cloud_store import check
+            check()
         self.organizer.stop()
         attempt = self.state.attempts(key) + 1
         self.state.update(key, status="running", attempts=attempt, started=now.isoformat())
