@@ -2180,6 +2180,9 @@ async def on_startup():
         mark_dirty()
     asyncio.create_task(lead_followup_loop())
     asyncio.create_task(memory_loop())
+    if os.getenv("LF_MODE") == "live":
+        import audit_metrics
+        asyncio.create_task(audit_metrics.run(memory))
     await set_commands()
     if openai_client:
         try:
