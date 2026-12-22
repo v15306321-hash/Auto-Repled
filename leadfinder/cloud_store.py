@@ -172,7 +172,7 @@ if __name__=="__main__":
     import sys
     import shutil
     import subprocess
-    import atexit
+
     if sys.argv[1:2]==["stage"]:
         stage(Path(sys.argv[2]))
     elif sys.argv[1:2]==["worker"]:
@@ -193,6 +193,8 @@ if __name__=="__main__":
                 subprocess.run([sys.executable,"autopilot.py","--dry-run"],cwd=work,check=True)
                 print("LF dry run OK",flush=True)
             elif mode=="live":
+                check()
+                subprocess.run([sys.executable,"cloud_guard.py"],cwd=work,check=True,timeout=210)
                 check()
                 os.chdir(work)
                 os.execv(sys.executable,[sys.executable,"autopilot.py"])

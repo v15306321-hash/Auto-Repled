@@ -179,11 +179,21 @@ async def run(args) -> None:
     while True:
         from cloud_guard import guard
         guard()
+        failures = []
         for account in finder.session_names(args.accounts):
             try:
                 await asyncio.wait_for(organize(account, args.apply), ACCOUNT_TIMEOUT)
             except Exception as e:                  # один аккаунт не должен останавливать остальные
+                failures.append(account)
                 log.warning("%s: не удалось разложить чаты (%s: %s)", account, type(e).__name__, e)
+        import os
+        if os.getenv("LF_EPOCH"):
+            import cloud_store
+            from datetime import timezone
+            path = cloud_store.ROOT / "organizer_check.json"
+            import json
+            path.write_text(json.dumps({"at":datetime.now(timezone.utc).isoformat(),"failed":failures}),encoding="utf8")
+            cloud_store.checkpoint(path)
         if not args.every:
             return
         await asyncio.sleep(args.every * 60)

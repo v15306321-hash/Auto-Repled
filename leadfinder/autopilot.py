@@ -159,6 +159,8 @@ def run_command(args: list[str], timeout: float, log_path: Path, stop=lambda: Fa
 
 def external_running(cmd: list[str]) -> bool:
     """Идёт ли уже такой же шаг, запущенный не автопилотом (например, вручную из терминала)."""
+    if os.name != "nt":
+        return False
     ps = "Get-CimInstance Win32_Process -Filter \"Name like 'python%'\" | ForEach-Object { $_.CommandLine }"
     try:
         out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True,
@@ -428,8 +430,13 @@ def run_forever(dry_run: bool = False) -> None:
         while not paused.exists():
             keep_awake()
             try:
-                pilot.tick()
+                action = pilot.tick()
+                if os.getenv("LF_EPOCH") and (action != "idle" or not getattr(pilot, "reported", False)):
+                    print("LF autopilot", action, flush=True)
+                    pilot.reported = True
             except Exception:                                 # любой сбой не должен убивать автопилот
+                if os.getenv("LF_EPOCH"):
+                    print("LF autopilot error",type(sys.exc_info()[1]).__name__,flush=True)
                 log.exception("Сбой в круге автопилота, продолжаю")
             time.sleep(TICK_SECONDS)
     finally:
