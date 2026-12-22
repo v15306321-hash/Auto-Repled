@@ -130,6 +130,18 @@ class PipelineTests(unittest.TestCase):
         asyncio.run(go())
         return client, state
 
+    def test_official_group_posts_only(self):
+        from unittest.mock import patch, AsyncMock
+        official = msg(1, 1, "x"*650 + " Доставка сегодня")
+        official.from_id = SimpleNamespace(channel_id=1)
+        member = msg(2, 1, "пишите @private")
+        c = dict(id=1, access_hash=7, group=True, username="sample")
+        with patch.object(finder,"read_messages",AsyncMock(return_value=[member, official])):
+            asyncio.run(finder.enrich_channel(FakeClient(),c))
+        self.assertEqual(len(c["msgs"]),1)
+        self.assertTrue(c["msgs"][0]["ru"])
+        self.assertNotIn("private",str(c))
+
     def test_end_to_end(self):
         client, state = self.run_all()
         keys = set(state.candidates)

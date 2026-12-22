@@ -148,12 +148,29 @@ def detect_language(texts: list[str]) -> str:
     return "uz" if uz >= 2 and uz / total >= 0.8 else "ru"
 
 
+# Ищем фрагмент даже внутри смешанного объявления. Один город или бренд не определяет язык.
+_RU_HINT = re.compile(
+    r"\b(?:доставк[аиуой]+|заказ(?:ать|ы|ов|а)?|бронировани[ея]|бронируйте|запис(?:ь|аться)|"
+    r"скидк[аиу]|открыт[ыо]|открытие|бесплатно|здравствуйте|добро пожаловать|жд[её]м|"
+    r"пишите|звоните|расписание|работаем|сегодня|завтра|новинки|наличии|подробнее|"
+    r"записывайтесь|свободные|принимаем|приглашаем|стоимость|уточняйте|выбирайте|"
+    r"пожалуйста|приходите|русский|по-русски|русском|поддержка|распродажа|цены)\b", re.I)
+
+
 def writes_russian(texts: list[str]) -> bool:
-    """Можно ли писать по-русски. texts: [название и описание, описание, посты...].
-    Есть посты: русских не меньше двух и не меньше узбекских. Нет постов: хоть что-то по-русски."""
-    langs = [post_language(t) for t in texts if t]
-    ru, other = langs.count("ru"), langs.count("uz") + langs.count("other")
-    return ru >= (2 if len(texts) > 2 else 1) and ru >= other
+    """Достаточно одного русского фрагмента независимо от доли других языков."""
+    for text in texts:
+        clean = re.sub(r"https?://\S+|@\w+", " ", text or "")
+        if _RU_HINT.search(clean):
+            return True
+        for part in re.split(r"[\n|/;!?•]+", clean.lower()):
+            if _KZ_KG.search(part) or _UZ_CYR.search(part):
+                continue
+            words = re.findall(r"[а-яё]+", part)
+            if len(words) >= 2 and not set(words) & _UZ_CYR_WORDS:
+                if post_language(" ".join(words)) == "ru":
+                    return True
+    return False
 
 
 # ---------------------------------------------------------------- приветствия

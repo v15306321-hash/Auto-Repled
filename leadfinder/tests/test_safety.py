@@ -122,17 +122,29 @@ class DeliveryErrorTests(unittest.TestCase):
 class ScheduleCommandTests(unittest.TestCase):
     """Тот самый путь, которым ходит автопилот: outreach.py schedule --send."""
 
-    def run_schedule(self, data, client, leads):
+    def run_schedule(self, data, client, leads, limit=30):
         async def no_wait(_seconds):
             pass
 
-        args = outreach.build_parser().parse_args(["schedule", "--send", "--daily-limit", "25"])
+        args = outreach.build_parser().parse_args(["schedule", "--send", "--daily-limit", str(limit)])
         with mock.patch.object(outreach, "DATA", data), mock.patch.object(outreach, "sleep", no_wait), \
                 mock.patch.object(outreach, "_args_plan", lambda a, s, st: (
                     [x for x in leads if x["id"] not in st.done_ids()], {"phone_only": [], "not_russian": 0})), \
                 mock.patch.object(finder, "make_client", lambda name: client):
             asyncio.run(outreach.cmd_schedule(args))
         return outreach.OutreachState(data / "outreach.json").load()
+
+    def test_fill_from_archive_and_repeat(self):
+        data, client = tmpdir(), Telegram(queued=["b"])
+        with mock.patch.object(outreach, "datetime", frozen(datetime(2026, 12, 18, 1, tzinfo=TZ))):
+            self.run_schedule(data, client, [lead("a")], 2)
+            rows = [lead("b"), dict(lead("c"), reserve=True), dict(lead("d"), reserve=True)]
+            st = self.run_schedule(data, client, rows, 2)
+            self.run_schedule(data, client, rows, 2)
+        self.assertEqual(set(st.sent), {"a", "c"})
+        self.assertTrue(st.sent["c"]["reserve"])
+        self.assertEqual(len(client.sent), 2)
+        self.assertGreaterEqual(abs((client.sent[0][2]-client.sent[1][2]).total_seconds()), min(outreach.GAP_SECONDS))
 
     def test_schedules_once_and_never_again(self):
         data, client = tmpdir(), Telegram()

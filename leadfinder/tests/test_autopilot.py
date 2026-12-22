@@ -275,7 +275,7 @@ class SafetyTests(unittest.TestCase):
             self.assertIn(cmd[0], ("finder.py", "outreach.py"))
         schedule = dict((k, c) for k, _l, c, _t in autopilot.STAGES)["schedule"]
         self.assertEqual(schedule[schedule.index("--accounts") + 1], "leadfinder")   # пишет только основной
-        self.assertEqual(schedule[schedule.index("--daily-limit") + 1], "25")
+        self.assertEqual(schedule[schedule.index("--daily-limit") + 1], "30")
         self.assertIn("--send", schedule)
 
     def test_dry_run_changes_nothing_real(self):

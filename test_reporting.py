@@ -38,8 +38,32 @@ class Reporting(unittest.TestCase):
                                         "2":{"date":"2026-12-21","account":"acc2"}}},
                "last_search.json":{"rows":{"acc2":{"done":14,"planned":20}}},
                "followups.json":{"chats":{"42":{"sent_at":"2026-12-21T22:00:00+00:00"}}}}
+        files["funnel.json"]={"day":"2026-12-22","limit":30,"scheduled":19,"recipient":"private"}
         day=mail.summarize(files,1,now)
+        self.assertEqual(day["funnel"],dict(limit=30,scheduled=1,reserve=0))
+        files["funnel.json"]["day"]="2026-12-21"
+        self.assertIsNone(mail.summarize(files,1,now)["funnel"])
         self.assertEqual((day["greetings"],day["pending"],day["followed"]),(1,1,1))
         self.assertEqual(day["rows"][1]["done"],14)
         self.assertNotIn("private",str(day))
         self.assertEqual(mail.summarize(files,7,now)["greetings"],2)
+
+    def test_ai_numbers_only(self):
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock
+        with patch.dict(os.environ, BOT_TOKEN="11111:dummy", GEMINI_API_KEY="dummy",
+                        BASE_URL="https://example.org", ADMIN_ID="123", CLIENT_STATS_EXCLUDE="123,456"):
+            import bot
+        f=dict(limit=30,scheduled=5,reserve=1,missing=3,skipped=0,other_failures=0,language=8)
+        client=MagicMock()
+        answer=MagicMock()
+        answer.choices[0].message.content="<example>"
+        create=client.chat.completions.create=AsyncMock(return_value=answer)
+        payload=dict(funnel=f,checkErrors=0,steps={},rows=["private"])
+        with patch.object(mail,"report",AsyncMock(return_value=payload)), patch.object(bot,"openai_client",client), patch.object(bot,"openai_models",["mock"],create=True):
+            note=asyncio.run(bot.daily_audit())
+            self.assertIn("25",note)
+            self.assertIn("&lt;example&gt;",note)
+            self.assertNotIn("private",str(create.call_args))
+            create.side_effect=TimeoutError
+            self.assertIn("25",asyncio.run(bot.daily_audit()))

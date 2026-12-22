@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 
 TZ = timezone(timedelta(hours=5))
 ACCOUNTS = ("leadfinder", "acc2", "acc3", "acc4")
-FILES = ("autopilot.json", "outreach.json", "followups.json", "last_search.json",
+FILES = ("funnel.json", "autopilot.json", "outreach.json", "followups.json", "last_search.json",
          "organizer_check.json", "channel_delivery.json")
 _lock = asyncio.Lock()
 _cache = None
@@ -59,7 +59,15 @@ def summarize(files, days, now):
         rows.append(dict(name=name, greetings=sum((r.get("account") or "leadfinder")==name for r in sent),
                          done=row.get("done"), planned=row.get("planned"), channels=row.get("channels"),
                          users=row.get("users"), until=stamp(row.get("until")), status=row.get("status")))
-    return dict(asOf=stamp(now.isoformat()), day=pilot["day"],
+    funnel = files.get("funnel.json", {})
+    today = now.date().isoformat()
+    daily = [r for r in outreach["sent"].values() if r.get("date")==today]
+    summary = None
+    if funnel.get("day")==today:
+        summary = {k:funnel[k] for k in ("limit","language","off_topic","no_username","missing",
+                    "other_failures","previous","candidates","leads","skipped") if type(funnel.get(k)) is int}
+        summary.update(scheduled=len(daily), reserve=sum(bool(r.get("reserve")) for r in daily))
+    return dict(funnel=summary, asOf=stamp(now.isoformat()), day=pilot["day"],
                 steps={k:pilot["stages"].get(k,{}).get("status","pending") for k in ("search","plan","schedule")},
                 greetings=len(sent), pending=len(future), immediate=sum(not r.get("scheduled") for r in sent),
                 next=min(future).strftime("%d.%m %H:%M") if future else None,

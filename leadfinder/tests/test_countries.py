@@ -109,7 +109,8 @@ class LocalTimeTests(unittest.TestCase):
     def test_kazakh_text_is_not_russian(self):
         kz = "Біз сізді күтеміз! Мәзір және бағалар"
         self.assertEqual(rules.post_language(kz), "other")
-        self.assertFalse(rules.writes_russian(["Кафе", "", kz, kz, "Ждём вас каждый день"]))
+        self.assertFalse(rules.writes_russian(["Кафе", "", kz, kz]))
+        self.assertTrue(rules.writes_russian(["Кафе", "", kz, kz, "Ждём вас каждый день"]))
 
 
 class PriorityTests(unittest.TestCase):

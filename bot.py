@@ -2096,6 +2096,36 @@ async def on_private(message: Message):
         await on_visitor_message(message)
 
 
+async def daily_audit():
+    """Диагностика только по числам. У модели нет доступа к действиям бота."""
+    import mailing_panel
+    report = await mailing_panel.report(1)
+    f = report.get("funnel")
+    if not f:
+        return "\n\nРассылка · нет итогов планирования за сегодня."
+    remaining = max(0, f["limit"] - f["scheduled"])
+    result = (f"\n\nРассылка · запланировано {f['scheduled']} из {f['limit']}, из базы {f['reserve']}."
+              f" Свободно мест: {remaining}. Не найдены: {f['missing']}. Пропущено: {f['skipped']}."
+              f" Прочие отказы: {f['other_failures']}. Без признаков русского: {f['language']}.")
+    if openai_client and openai_models:
+        try:
+            metrics = dict(f, check_errors=report["checkErrors"],
+                           failed_stages=sum(v=="failed" for v in report["steps"].values()))
+            response = await asyncio.wait_for(openai_client.chat.completions.create(
+                model=openai_models[0], max_tokens=700, messages=[dict(role="user", content=(
+                "Ты аналитик. По-русски, до 400 символов, без разметки. Найди узкое место или ошибку "
+                "и предложи одну проверку или улучшение. Отделяй гипотезы. Не предлагай обход "
+                "ограничений, повторы получателям или повышение лимита. scheduled — план, не доставка. "
+                "previous — старые кандидаты в последнем плане, reserve — из базы за день. "
+                "language — отсеяны по языку, missing — контакт не найден. " + str(metrics)))]), 18)
+            note = (response.choices[0].message.content or "").strip()
+            if note:
+                result += "\nИИ · " + html.escape(note[:500])
+        except Exception as exc:
+            logging.warning("Анализ рассылки недоступен (%s)", type(exc).__name__)
+    return result
+
+
 async def memory_loop():
     """Раз в 5 минут: сохранить память, если что-то изменилось, и прислать дневной отчёт в REPORT_HOUR."""
     while True:
@@ -2105,8 +2135,13 @@ async def memory_loop():
                 await save_memory()
             now = datetime.now(TASHKENT)
             if ADMIN_ID and now.hour >= REPORT_HOUR and memory["report_day"] != today():
+                audit = ""
+                try:
+                    audit = await asyncio.wait_for(daily_audit(), 30)
+                except Exception as exc:
+                    logging.warning("Нет данных рассылки (%s)", type(exc).__name__)
                 memory["report_day"] = today()
-                await bot.send_message(ADMIN_ID, "🗓 Отчёт за день\n\n" + stats_text(1), reply_markup=kb(
+                await bot.send_message(ADMIN_ID, "🗓 Отчёт за день\n\n" + stats_text(1) + audit, reply_markup=kb(
                     [btn("📊 За 7 дней", "a:st:7", BLUE), btn("🛠 Панель", "a:home")]))
                 await save_memory()
         except Exception:

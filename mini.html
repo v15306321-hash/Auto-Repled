@@ -466,7 +466,14 @@ async function loadMail(range){
   for(const [label,n] of [['Приветствий',r.greetings],['В очереди',r.pending],['Напоминаний',r.followed],['Пропущено',r.skipped],['Ошибок',r.failed],['Без отложенной отправки',r.immediate]]){
    const cell=el('div',stats);el('strong',cell,'',n);el('small',cell,'',label);
   }
-  el('small',box,'','Приветствия по дате постановки. Очередь рассчитана по расписанию Telegram. Доставка не подтверждена.');
+  el('small',box,'','Приветствия по дате отправки в расписании. Очередь рассчитана по расписанию Telegram. Доставка не подтверждена.');
+  if(r.funnel){
+   const f=r.funnel;
+   el('h2',box,'','Сегодня · '+f.scheduled+' из '+f.limit);
+   el('p',box,'','Из базы — '+f.reserve+' · осталось мест — '+Math.max(0,f.limit-f.scheduled));
+   el('small',box,'','Последний отбор · подходят '+f.candidates+', из них ранее найдены '+f.previous+'. Без признаков русского — '+f.language+', вне темы — '+f.off_topic+'.');
+   el('p',box,'','За день · контакт не найден — '+f.missing+', пропущено — '+f.skipped+', прочие отказы — '+f.other_failures+'.');
+  }
   if(r.next)el('p',box,'','Ближайшее в выборке · '+r.next);
   el('h2',box,'','Автопилот · '+r.day);
   const names={pending:'Ожидает',running:'В работе',done:'Готово',retry:'Ждёт повтора',failed:'Не выполнено'};

@@ -7,6 +7,10 @@ def guard():
         check()
 
 
+class AlreadyReserved(RuntimeError):
+    pass
+
+
 def reserve(kind, *args):
     if not os.getenv("LF_EPOCH"):
         return
@@ -18,7 +22,7 @@ def reserve(kind, *args):
         active(db,sid,epoch)
         if not db.execute("INSERT INTO lf_reserved(tag) VALUES (%s) ON CONFLICT DO NOTHING RETURNING tag",
                           (tag,)).fetchone():
-            raise RuntimeError("Delivery already reserved; review Telegram before retrying")
+            raise AlreadyReserved("Delivery already reserved; review Telegram before retrying")
 
 
 async def preflight():

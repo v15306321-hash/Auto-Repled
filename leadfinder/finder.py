@@ -26,6 +26,7 @@ from pathlib import Path
 
 from telethon import TelegramClient, errors, functions, types
 
+import outreach_rules
 import alerts
 import analyze
 import fsutil
@@ -182,7 +183,9 @@ def channel_username(ch) -> str | None:
 
 def add_channel(state: State, ch, query: str, niche: str, city: str | None) -> int:
     """Добавляет публичный канал в кандидаты. Возвращает 1, если канал новый."""
-    if not getattr(ch, "broadcast", False):          # группы и чаты не берём: это не «витрина» заведения
+    group = not getattr(ch, "broadcast", False)
+    if group and (not getattr(ch, "megagroup", False) or getattr(ch, "forum", False)
+                  or re.search(r"\b(чат|chat|барахолка|объявления)\b", ch.title or "", re.I)):
         return 0
     if getattr(ch, "scam", False) or getattr(ch, "fake", False) or getattr(ch, "access_hash", None) is None:
         return 0
@@ -195,9 +198,9 @@ def add_channel(state: State, ch, query: str, niche: str, city: str | None) -> i
     new = c is None
     if new:
         c = state.candidates[key] = {
-            "key": key, "kind": "channel", "id": ch.id, "access_hash": ch.access_hash,
+            "key": key, "kind": "channel", "group": group, "id": ch.id, "access_hash": ch.access_hash,
             "username": username, "title": title, "subs": getattr(ch, "participants_count", None),
-            "found_via": [], "niches": [], "city_hint": city, "enriched": False,
+            "found_day": os.getenv("LF_SEARCH_DAY"), "found_via": [], "niches": [], "city_hint": city, "enriched": False,
         }
     if query not in c["found_via"]:
         c["found_via"].append(query)
@@ -225,7 +228,7 @@ def add_user(state: State, u, query: str, niche: str, city: str | None) -> int:
         c = state.candidates[key] = {
             "key": key, "kind": "user", "id": u.id, "access_hash": u.access_hash,
             "username": username, "title": name, "first_name": getattr(u, "first_name", None),
-            "last_name": getattr(u, "last_name", None), "found_via": [], "niches": [],
+            "last_name": getattr(u, "last_name", None), "found_day": os.getenv("LF_SEARCH_DAY"), "found_via": [], "niches": [],
             "city_hint": city, "enriched": False,
         }
     if query not in c["found_via"]:
@@ -355,13 +358,41 @@ def msg_to_dict(m) -> dict | None:
     return {
         "id": m.id,
         "date": analyze.parse_dt(m.date).isoformat(),
-        "text": text[:600],
+        "text": text[:600], "ru": outreach_rules.writes_russian([text]),
         "views": getattr(m, "views", None),
         "fwd": bool(getattr(m, "fwd_from", None)),
         "urls": list(dict.fromkeys(urls)),
         "mentions": analyze.extract_mentions(text),
         "phones": analyze.extract_phones(text),
     }
+
+
+_logo_budget = 8
+
+
+async def logo_hint(client, c):
+    global _logo_budget
+    if (_logo_budget <= 0 or not os.getenv("LF_SEARCH_DAY") or not c.get("username")
+            or not c.get("msgs") or c.get("avatar_ru")
+            or any(m.get("ru") and not m.get("fwd") for m in c.get("msgs", []))
+            or outreach_rules.writes_russian([c.get("title"), c.get("about")])
+            or not (analyze.extract_mentions(c["about"]) or analyze.extract_phones(c["about"]))):
+        return
+    try:
+        import avatar_text
+        if not await asyncio.to_thread(avatar_text.model):
+            return
+        _logo_budget -= 1
+        peer = types.InputPeerChannel(c["id"], c["access_hash"])
+        data = await client.download_profile_photo(peer, file=bytes, download_big=False)
+        if data:
+            c["avatar_ru"] = await asyncio.to_thread(avatar_text.russian, data)
+    except errors.FloodWaitError as e:
+        raise FloodTooLong(int(e.seconds)) from e
+    except ACCOUNT_BROKEN + (errors.PeerFloodError,):
+        raise
+    except Exception as exc:
+        log.info("OCR недоступен (%s)", type(exc).__name__)
 
 
 async def enrich_channel(client, c: dict) -> None:
@@ -372,7 +403,12 @@ async def enrich_channel(client, c: dict) -> None:
     c["subs"] = getattr(fc, "participants_count", None) or c.get("subs")
     raw = await read_messages(client, types.InputPeerChannel(c["id"], c["access_hash"]),
                               config.MESSAGES_PER_CHANNEL)
+    if c.get("group"):
+        # Use only messages published as the group itself, never member messages.
+        raw = [m for m in raw if getattr(getattr(m, "from_id", None), "channel_id", None) == c["id"]
+               and not getattr(m, "fwd_from", None)]
     c["msgs"] = [d for d in (msg_to_dict(m) for m in raw if getattr(m, "date", None)) if d]
+    await logo_hint(client, c)
     c["enriched"] = True
 
 

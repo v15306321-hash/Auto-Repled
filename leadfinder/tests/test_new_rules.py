@@ -16,7 +16,9 @@ class RussianOnlyTests(unittest.TestCase):
     def test_uzbek_channel_is_rejected(self):
         uz = "Bizning menyu: mazali taomlar va yetkazib berish"
         ru = "Свежая выпечка каждый день, доставка по городу"
-        self.assertFalse(rules.writes_russian(["Kafe Uz", "", uz, uz, ru]))
+        self.assertFalse(rules.writes_russian(["Kafe Uz", "", uz, uz]))
+        self.assertTrue(rules.writes_russian(["Kafe Uz", "", uz, uz, ru]))
+        self.assertTrue(rules.writes_russian([uz + " / Доставка"]))
         self.assertTrue(rules.writes_russian(["Кафе Ромашка", "", ru, ru, uz]))
 
     def test_shop_word_allowed_only_for_shops(self):

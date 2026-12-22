@@ -11,7 +11,7 @@
 
 Правила (outreach_rules.py): бары, кальянные и паназиатская кухня утром, национальная кухня и
 остальные рестораны в обед, кофейни и пекарни вечером (время Ташкента); приветствия идут по кругу и зависят от времени суток;
-если канал целиком на узбекском, приветствие узбекское. Отправка ограничена числом в день.
+если нет признаков русского, пропускаем. Отправка ограничена числом в день.
 """
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ import report
 log = logging.getLogger("leadfinder")
 DATA, OUT = finder.DATA, finder.OUT
 
-DEFAULT_DAILY_LIMIT = 15           # осторожно: Telegram не любит много сообщений незнакомым людям
+DEFAULT_DAILY_LIMIT = 30           # осторожно: Telegram не любит много сообщений незнакомым людям
 GAP_SECONDS = (90, 300)            # пауза между приветствиями
 MAX_FLOOD_WAIT = 900               # если Telegram просит ждать дольше, останавливаемся до завтра
 PEER_FLOOD_PAUSE_DAYS = 2          # после ограничения за спам аккаунт не пишет сегодня и завтра
@@ -227,6 +227,11 @@ def build_plan(candidates: dict, niches: list[str], cities: list[str] | None, to
     """Кому писать: лучшие живые заведения без сайта и бота, у которых есть живой контакт."""
     seen = {s.lower().lstrip("@") for s in skip} | {d.lower() for d in done}
     stats = {"leads": 0, "no_contact": 0, "accounts": 0, "phone_only": [], "not_russian": 0}
+    # Сначала кандидаты текущего поиска, затем ранее найденные без предыдущего контакта.
+    today = now.astimezone(rules.TASHKENT).date().isoformat()
+    def language(c, texts):
+        return (bool(c.get("avatar_ru")) or rules.writes_russian(texts)
+                or any(m.get("ru") and not m.get("fwd") for m in c.get("msgs") or []))
     seen_phones: set[str] = {d for d in seen if d.startswith("+") or d.startswith("tel:")}
     seen_phones |= {d[4:] for d in seen if d.startswith("tel:")}
     items: list[dict] = []
@@ -237,6 +242,7 @@ def build_plan(candidates: dict, niches: list[str], cities: list[str] | None, to
     # иначе со временем верх списка займут те, кому уже писали, а новые туда не попадут
     leads = report.select_leads(rows, len(rows), cities)
     stats["leads"] = len(leads)
+    leads.sort(key=lambda row: candidates[row["key"]].get("found_day") != today)
     for row in leads:
         c = candidates[row["key"]]
         if row["handle"].lstrip("@").lower() in seen:         # сам канал в списке пропуска или уже обработан
@@ -251,27 +257,27 @@ def build_plan(candidates: dict, niches: list[str], cities: list[str] | None, to
             phones = [clean_phone(p) for p in row.get("phones") or []]
             phones = [p for p in phones if local_phone(p) and p not in seen_phones]
             if phones and not row["contacts"]:        # юзера нет совсем, но можно написать по номеру
-                seen_phones.update(phones)
                 own = [m.get("text") or "" for m in c.get("msgs") or [] if not m.get("fwd")]
                 texts = [f"{c.get('title', '')}\n{c.get('about', '')}"] + [c.get("about") or ""] + own
-                if not rules.writes_russian(texts):
+                if not language(c, texts):
                     stats["not_russian"] += 1
                     continue
+                seen_phones.update(phones)
                 stats["phone_only"].append(make_item(row["title"] or row["handle"], row["handle"], [], texts,
                                                      "только телефон", phones=phones, niche=row["niche"],
                                                      about=c.get("about") or "", city=row["city"]))
             continue
-        seen.update(u.lower() for u in recipients)
         own = [m.get("text") or "" for m in c.get("msgs") or [] if not m.get("fwd")]
         texts = [f"{c.get('title', '')}\n{c.get('about', '')}"] + [c.get("about") or ""] + own
-        if not rules.writes_russian(texts):
+        if not language(c, texts):
             stats["not_russian"] += 1
             continue
+        seen.update(u.lower() for u in recipients)
         items.append(make_item(row["title"] or row["handle"], row["handle"], recipients, texts,
                                context_line(c, recipients[0]), niche=row["niche"], about=c.get("about") or "",
                                city=row["city"]))
 
-    for c in candidates.values():
+    for c in sorted(candidates.values(), key=lambda x: x.get("found_day") != today):
         if c.get("kind") != "user" or not c.get("enriched") or not c.get("username"):
             continue
         row = analyze.analyze_account(c, now, niches)
@@ -285,12 +291,16 @@ def build_plan(candidates: dict, niches: list[str], cities: list[str] | None, to
         seen.add(c["username"].lower())
         stats["accounts"] += 1
         texts = [f"{row['name']}\n{c.get('about', '')}\n{row['biz_address']}", c.get("about") or ""]
-        if not rules.writes_russian(texts):
+        if not language(c, texts):
             stats["not_russian"] += 1
             continue
         items.append(make_item(row["name"] or row["handle"], row["handle"], [c["username"]], texts,
                                "личный аккаунт заведения", niche=row["niche"], about=c.get("about") or "",
                                city=row["city"]))
+    sources = {"@" + str(c.get("username") or "").lower() for c in candidates.values()
+               if c.get("found_day") == today}
+    for item in items + stats["phone_only"]:
+        item["reserve"] = item["source"].lower() not in sources
     items.sort(key=country_rank)                      # стабильно: внутри страны порядок по качеству сохраняется
     stats["phone_only"].sort(key=country_rank)
     return items, stats
@@ -415,8 +425,12 @@ async def deliver(client, item: dict, st: OutreachState, now: datetime,
             text, counters["uz"] = rules.next_uz_greeting(counters["uz"])
         else:
             text, counters["ru"] = rules.next_greeting(counters["ru"], rules.local_hour(at or now, item.get("country")))
-        from cloud_guard import reserve
-        reserve("greeting", getattr(entity, "id", chosen))
+        from cloud_guard import reserve, AlreadyReserved
+        try:
+            reserve("greeting", getattr(entity, "id", chosen))
+        except AlreadyReserved:
+            st.skipped[item["id"]] = {"recipient": chosen, "reason": "контакт зарезервирован", "date": today}
+            return "skipped"
         if at:
             await client.send_message(entity, text, schedule=at)
         else:
@@ -457,7 +471,7 @@ async def deliver(client, item: dict, st: OutreachState, now: datetime,
     st.counters = counters
     st.sent[item["id"]] = {"recipient": chosen, "venue": item["venue"], "text": text, "category": item["category"],
                            "lang": item["lang"], "at": (at or now).isoformat(), "date": today, "account": account,
-                           "scheduled": bool(at)}
+                           "scheduled": bool(at), "reserve": bool(item.get("reserve"))}
     log.info("Отправлено %s (%s): «%s»", ("@" + chosen) if item["recipients"] else chosen, item["venue"], text)
     return "sent"
 
@@ -518,13 +532,13 @@ def free_time(busy: list[datetime], start: datetime, rng=random) -> datetime:
 
 
 def plan_slots(items: list[dict], accounts: list[str], counts: dict, now: datetime, days: int,
-               limit: int, rng=random) -> list[tuple[datetime, str, dict]]:
+               limit: int, rng=random, occupied=None) -> list[tuple[datetime, str, dict]]:
     """Расписание: (время, аккаунт, лид). Дневной лимит достаётся лидам по порядку списка (лучшие
     первыми), а время каждому подбирается в окне его категории. Не больше limit в день на аккаунт,
     между сообщениями одного аккаунта пауза GAP_SECONDS."""
     left = list(items)
     used = dict(counts)
-    busy: dict[str, list[datetime]] = {a: [] for a in accounts}
+    busy = {a: list((occupied or {}).get(a, [])) for a in accounts}
     slots: list[tuple[datetime, str, dict]] = []
     for day in range(days):
         date = now + timedelta(days=day)
@@ -543,7 +557,7 @@ def plan_slots(items: list[dict], accounts: list[str], counts: dict, now: dateti
             first = max(begin + timedelta(seconds=rng.uniform(0, 300)), now + timedelta(minutes=5))
             for acc in able:
                 at = free_time(busy[acc], first, rng)
-                if at < finish:
+                if at < finish and at.date() == date.date():
                     slots.append((at, acc, item))
                     busy[acc].append(at)
                     used[(acc, key)] = used.get((acc, key), 0) + 1
@@ -557,11 +571,33 @@ def sender_session(account: str) -> str:
     return "outreach" if account == "leadfinder" else account
 
 
+def booked_times(st):
+    busy = {}
+    for r in st.sent.values():
+        if r.get("at"):
+            busy.setdefault(r.get("account") or "leadfinder", []).append(datetime.fromisoformat(r["at"]))
+    return busy
+
+
+def save_funnel(st, stats, items, day, limit):
+    key = day.isoformat()
+    sent = [r for r in st.sent.values() if r.get("date") == key]
+    failed = [r for r in st.failed.values() if r.get("date") == key]
+    numbers = dict(day=key, limit=limit, scheduled=len(sent), reserve=sum(bool(r.get("reserve")) for r in sent),
+                   missing=sum(r.get("reason") == "нет такого человека" for r in failed),
+                   other_failures=sum(r.get("reason") != "нет такого человека" for r in failed),
+                   skipped=sum(r.get("date")==key for r in st.skipped.values()),
+                   candidates=len(items), previous=sum(bool(i.get("reserve")) for i in items),
+                   language=stats.get("not_russian",0), off_topic=stats.get("off_topic",0),
+                   no_username=stats.get("no_contact",0), leads=stats.get("leads",0))
+    fsutil.write_text_atomic(DATA / "funnel.json",json.dumps(numbers))
+
+
 async def cmd_schedule(args) -> None:
     state = finder.State(DATA / "state.json").load()
     st = OutreachState(DATA / "outreach.json").load()
     items, stats = _args_plan(args, state, st)
-    items = items + stats["phone_only"]
+    items = sorted(items + stats["phone_only"], key=lambda x: x.get("reserve",False))
     accounts = finder.session_names(args.accounts)
     now = datetime.now(rules.TASHKENT)
     for acc in list(accounts):                   # аккаунту на паузе лидов не отдаём: они достанутся другим дням
@@ -570,7 +606,8 @@ async def cmd_schedule(args) -> None:
             log.warning("Аккаунт %s на паузе после ограничения Telegram до %s. Снять раньше: python outreach.py resume",
                         acc, until)
             accounts.remove(acc)
-    slots = plan_slots(items, accounts, account_counts(st), now, args.days, args.daily_limit)
+    slots = plan_slots(items, accounts, account_counts(st), now, args.days, args.daily_limit,
+                       occupied=booked_times(st))
     log.info("Русскоязычных в очереди: %d (отсеяно не на русском: %d). В расписание на %d дн.: %d",
              len(items), stats["not_russian"], args.days, len(slots))
     for at, acc, item in slots:
@@ -579,6 +616,8 @@ async def cmd_schedule(args) -> None:
         log.info("Это только расписание. Чтобы поставить сообщения в отложенные, добавьте --send.")
         return
     total = 0
+    attempted = {item["id"] for _, _, item in slots}
+    save_funnel(st, stats, items, now.date(), args.daily_limit)
     broken: list[str] = []                       # аккаунты, у которых что-то сломано: вход или сеть Telegram
     for acc in accounts:
         mine = [(at, item) for at, a, item in slots if a == acc]
@@ -592,10 +631,22 @@ async def cmd_schedule(args) -> None:
                 broken.append(acc)
                 continue
             failures = 0
-            for at, item in mine:
+            while mine:
+                at, item = mine.pop(0)
+                day = at.date()
+                if account_counts(st).get((acc,day.isoformat()),0) >= args.daily_limit:
+                    continue
                 before = st.blocked_date
                 for _attempt in range(2):          # после короткого FloodWait пробуем того же ещё раз
-                    at = max(at, datetime.now(rules.TASHKENT) + timedelta(minutes=2))
+                    current = datetime.now(rules.TASHKENT)
+                    if at < current + timedelta(minutes=2):
+                        busy = booked_times(st).get(acc,[]) + [t for t,_ in mine]
+                        at = free_time(busy,current+timedelta(minutes=2))
+                    local = at.astimezone(rules.country_tz(item.get("country"),at))
+                    start, end = rules.WINDOWS[item["category"]]
+                    if at.date()!=day or not start <= local.hour < end:
+                        status = "expired"
+                        break
                     status = await deliver(client, item, st, datetime.now(rules.TASHKENT), at=at, account=acc)
                     if status != "retry":
                         break
@@ -608,6 +659,21 @@ async def cmd_schedule(args) -> None:
                     break
                 st.save()
                 total += status == "sent"
+                if status in ("failed", "skipped", "expired") and args.days==1:
+                    excluded = attempted | st.done_ids()
+                    remaining = [x for x in items if x["id"] not in excluded]
+                    busy = booked_times(st)
+                    busy.setdefault(acc,[]).extend(t for t,_ in mine)
+                    current = datetime.now(rules.TASHKENT)
+                    if current.date() == now.date():
+                        counts = account_counts(st)
+                        key = (acc,day.isoformat())
+                        counts[key] = counts.get(key,0)+len(mine)
+                        extra = plan_slots(remaining,[acc],counts,current,1,args.daily_limit,occupied=busy)
+                        if extra:
+                            t,_,replacement = extra[0]
+                            attempted.add(replacement["id"])
+                            mine.append((t,replacement))
                 failures = failures + 1 if status == "error" else 0
                 if failures >= MAX_ERRORS_IN_A_ROW:
                     log.warning("Аккаунт %s: %d сбоев Telegram подряд, останавливаюсь", acc, failures)
@@ -617,6 +683,7 @@ async def cmd_schedule(args) -> None:
         finally:
             st.save()
             await client.disconnect()
+    save_funnel(st, stats, items, now.date(), args.daily_limit)
     log.info("Поставлено в отложенные: %d", total)
     if broken and not total:                      # пусть автопилот увидит неудачу, повторит и предупредит
         sys.exit(f"Приветствия не поставлены, проверьте вход и связь: {', '.join(broken)}")
@@ -637,14 +704,18 @@ def _args_plan(args, state: finder.State, st: OutreachState):
     def fresh(rows: list[dict]) -> list[dict]:
         out = []
         for it in rows:
+            if it["id"] in excluded:
+                continue
             name = shorten_name(it.get("venue") or "").lower()
             if name not in seen:
                 seen.add(name)
                 out.append(it)
         return out
 
-    items = fresh(items)
-    stats["phone_only"] = fresh(stats["phone_only"])
+    excluded = st.done_ids()
+    ordered = fresh(sorted(items + stats["phone_only"], key=lambda x: x.get("reserve",False)))
+    items = [x for x in ordered if x["recipients"]]
+    stats["phone_only"] = [x for x in ordered if not x["recipients"]]
     return items, stats
 
 

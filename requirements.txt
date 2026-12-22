@@ -7,3 +7,5 @@ psycopg[binary]>=3.2,<4
 cryptography>=43
 ijson>=3.3,<4
 certifi>=2025.1.31
+tesserocr==2.13.0; sys_platform == "linux"
+Pillow==13.0.0; sys_platform == "linux"
