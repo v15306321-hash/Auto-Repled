@@ -90,11 +90,19 @@ class TestMini(AioHTTPTestCase):
         self.assertFalse(client["admin"])
         self.assertNotIn("state", client)
         self.assertNotIn("panel", client)
-        for action in ("status", "cancel", "search", "manage", "dashboard"):
+        for action in ("status", "cancel", "search", "manage", "dashboard", "mailing"):
             self.assertEqual((await self.post(42, action)).status, 403)
         owner = await (await self.post(OWNER, "init")).json()
         self.assertIn("tashkent", owner["cities"])
         self.assertIn("food", owner["niches"])
+
+    async def test_mailing_access(self):
+        with patch("mailing_panel.report",new=AsyncMock(return_value={"greetings":4})) as read:
+            self.assertEqual((await self.post(42,"mailing",days="7")).status,403)
+            self.assertEqual((await self.post(OWNER,"mailing",days="3")).status,400)
+            read.assert_not_awaited()
+            self.assertEqual(await (await self.post(OWNER,"mailing",days="7")).json(),{"greetings":4})
+            read.assert_awaited_once_with(7)
 
     async def test_two_services(self):
         visitor = await (await self.post(42, "init", view="admin")).json()

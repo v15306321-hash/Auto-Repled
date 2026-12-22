@@ -1,8 +1,9 @@
 <section id="dashboard" hidden>
 <h1>Обзор</h1>
+<button id="mailEntry" data-go="mailing"><span>Рассылка<small>Приветствия, поиск и отчёты</small></span><svg class="icon"><use href="#forward"/></svg></button>
 <div class="row line"><span>Автоответчик</span><span class="live" id="live"></span></div>
 <div class="count" id="periods"></div>
-<div id="metrics"></div>
+<div id="metrics"></div><small id="cleanSince"></small>
 <h2>Требуют внимания</h2>
 <div id="inbox"></div>
 <div class="trend"><div class="row"><strong>Новые заявки</strong><small>Последние 7 дней</small></div><div id="chart"></div></div>
@@ -30,3 +31,10 @@
 <button class="aux" data-go="results">Последние результаты<svg class="icon" aria-hidden="true"><use href="#forward"/></svg></button>
 </section>
 <section id="results" hidden><button class="aux" data-go="find"><svg class="icon" aria-hidden="true"><use href="#back"/></svg>Параметры поиска</button><h1>Результаты</h1><div id="report" aria-live="polite"></div><button class="primary" id="again"></button><div id="leads"></div></section>
+
+<section id="mailing" hidden>
+<button class="aux" data-go="dashboard"><svg class="icon"><use href="#back"/></svg>К обзору</button>
+<div class="row"><h1>Рассылка</h1><button class="link" id="mailReload">Обновить</button></div>
+<div class="count" id="mailPeriods"></div>
+<div id="mailData" aria-live="polite"></div>
+</section>

@@ -61,6 +61,20 @@ DEBOUNCE_SECONDS = float(os.environ.get("DEBOUNCE_SECONDS", "4"))  # ждать,
 LEAD_FOLLOWUP_HOURS = float(os.environ.get("LEAD_FOLLOWUP_HOURS", "0"))
 ADMIN_ID = int(os.environ.get("ADMIN_ID") or 0)     # ваш id: сюда вопросы клиентов и память (напишите боту /start)
 # Бота по его @имени может подключить к своему аккаунту любой. Обслуживаем только свои: ADMIN_ID и OWNER_IDS.
+EXCLUDED_CLIENTS = {str(ADMIN_ID), *re.findall(r"\d+", os.getenv("CLIENT_STATS_EXCLUDE", ""))}
+
+def customer(uid):
+    return str(uid) not in EXCLUDED_CLIENTS
+
+def customer_orders():
+    return [o for o in memory["orders"] if customer(o.get("uid"))]
+
+def customer_receipts():
+    return {k:v for k,v in memory["receipts"].items() if customer(k)}
+
+def customer_questions():
+    return {k:v for k,v in waiting_owner.items() if customer(k)}
+
 OWNER_IDS = {int(x) for x in re.findall(r"\d+", os.environ.get("OWNER_IDS", ""))}
 if ADMIN_ID:
     OWNER_IDS.add(ADMIN_ID)
@@ -315,6 +329,7 @@ memory_lock = asyncio.Lock()
 MEMORY_CAPTION = "Память автоответчика. Не открепляйте."
 MEMORY_DEFAULTS = {
     "services": [], "examples": [], "handed_off": [],
+    "client_stats": {},
     "stats": {},          # "2026-12-18" -> {"msg_in": 5, ...}
     "leads_log": [],      # последние лиды для панели
     "users": {},          # посетители бота: id -> {"lang", "first"}
@@ -351,12 +366,14 @@ def mark_dirty() -> None:
     memory_dirty = True
 
 
-def bump(key: str, n: int = 1) -> None:
+def bump(key: str, uid: int, n: int = 1) -> None:
     """Счётчик для статистики панели: по дням, храним 90 дней."""
-    day = memory["stats"].setdefault(today(), {})
+    if not customer(uid):
+        return
+    day = memory["client_stats"].setdefault(today(), {})
     day[key] = day.get(key, 0) + n
-    for old in sorted(memory["stats"])[:-90]:
-        memory["stats"].pop(old, None)
+    for old in sorted(memory["client_stats"])[:-90]:
+        memory["client_stats"].pop(old, None)
     mark_dirty()
 
 
@@ -468,10 +485,10 @@ async def on_message(message: Message):
         return
     history[chat_id].append({"role": "user", "content": " ".join(p for p in (media, text) if p)[:MAX_CLIENT_TEXT]})
     leads.pop(chat_id, None)  # клиент сам написал — напоминание про демо больше не нужно
-    bump("msg_in")
-    if chat_id not in seen_chats:
+    bump("msg_in", chat_id)
+    if customer(chat_id) and chat_id not in seen_chats:
         seen_chats[chat_id] = None
-        bump("new_chats")
+        bump("new_chats", chat_id)
 
     if memory["paused"]:
         logging.info("Чат %s (%s): автоответчик на паузе (панель) — не отвечаю", chat_id, label(chat_id))
@@ -693,7 +710,7 @@ async def notify_admin(conn_id: str | None, text: str) -> None:
 async def ask_owner(conn_id: str, chat_id: int, question: str) -> None:
     """Бот клиенту не отвечает: зовёт Влада с описанием, кто, на каком аккаунте и что хочет."""
     waiting_owner[chat_id] = question
-    bump("questions")
+    bump("questions", chat_id)
     await owner_id(conn_id)
     name = client_labels.get(chat_id, "клиент")
     link = f"https://t.me/{name[1:]}" if name.startswith("@") else f"tg://user?id={chat_id}"
@@ -806,7 +823,7 @@ async def reply(chat_id: int, conn_id: str):
             await asyncio.sleep(ROUND_PAUSE_MINUTES * 60)
     if not answer:
         logging.error("Чат %s: ни одного ответа за %d обходов", chat_id, MODEL_ROUNDS)
-        bump("failures")
+        bump("failures", chat_id)
         await notify_owner_failure(conn_id, chat_id)
         return
 
@@ -848,7 +865,7 @@ async def reply(chat_id: int, conn_id: str):
         logging.info("Чат %s: бот приостановлен вами в Telegram, ответ не отправлен", chat_id)
         return
     history[chat_id].append({"role": "assistant", "content": answer})
-    bump("replies")
+    bump("replies", chat_id)
     logging.info("Чат %s (%s): ответ отправлен", chat_id, label(chat_id))
     if asked_example:
         awaiting_example.add(chat_id)
@@ -856,7 +873,7 @@ async def reply(chat_id: int, conn_id: str):
     if is_lead:
         leads.setdefault(chat_id, {"conn_id": conn_id, "at": time.time(), "sent": False})
         notified_leads.add(chat_id)
-        bump("leads")
+        bump("leads", chat_id)
         memory["leads_log"] = (memory["leads_log"] + [{
             "at": datetime.now(TASHKENT).strftime("%d.%m %H:%M"), "chat": chat_id, "label": label(chat_id),
             "niche": (lead.group(1) or "other").lower()}])[-100:]
@@ -923,7 +940,7 @@ async def hand_off(conn_id: str, chat_id: int) -> None:
     awaiting_example.discard(chat_id)
     leads.pop(chat_id, None)
     memory["handed_off"] = (memory["handed_off"] + [chat_id])[-500:]
-    bump("handoffs")
+    bump("handoffs", chat_id)
     await save_memory()
     me = await owner_id(conn_id)
     label = client_labels.get(chat_id, f"клиент из чата {chat_id}")
@@ -1424,7 +1441,7 @@ def shop_screen(lang: str, screen: str):
 
 async def open_shop(message: Message, uid: int, screen: str) -> None:
     if str(uid) not in memory["users"] and uid != ADMIN_ID:
-        bump("bot_users")
+        bump("bot_users", uid)
     lang = user_lang(uid)
     if not lang:
         memory["users"].setdefault(str(uid), {"first": today()})
@@ -1459,7 +1476,7 @@ async def record_order(user, lang, item, from_app=False):
     memory["orders"] = (memory["orders"] + [{"at": datetime.now(TASHKENT).strftime("%d.%m %H:%M"), "uid": uid,
                                             "name": full_name, "username": user.username or "",
                                             "what": item, "lang": lang}])[-100:]
-    bump("orders")
+    bump("orders", uid)
     who = f"{html.escape(full_name)}" + (f" @{user.username}" if user.username else "")
     text = (f"🛒 <b>Заявка из бота</b>\nКлиент: {who} (id {uid})\nЧто: {html.escape(item)}\n"
             f"Язык: {tx.LANGS[lang][1]}\n\nОтветьте на это сообщение — ответ уйдёт клиенту в бот.")
@@ -1525,9 +1542,9 @@ async def on_shop_button(cb: CallbackQuery):
         return
     awaiting_receipt.pop(uid, None)
     if action == "prices":
-        bump("price_views")
+        bump("price_views", uid)
     if action == "pay":
-        bump("pay_views")
+        bump("pay_views", uid)
     await show(msg, uid, *shop_screen(lang, ":".join(parts[1:])))
 
 
@@ -1543,7 +1560,7 @@ async def on_visitor_message(message: Message) -> None:
             return
         awaiting_receipt.pop(uid, None)
         memory["receipts"][str(uid)] = {"at": datetime.now(TASHKENT).strftime("%d.%m %H:%M"), "name": user.full_name}
-        bump("receipts")
+        bump("receipts", uid)
         if ADMIN_ID:
             try:
                 await bot.copy_message(
@@ -1563,7 +1580,7 @@ async def on_visitor_message(message: Message) -> None:
     if time.time() - last_forward.get(uid, 0) < 30:     # не чаще раза в 30 секунд: защита от спама
         return
     last_forward[uid] = time.time()
-    bump("bot_messages")
+    bump("bot_messages", uid)
     await send_to_admin_with_relay(f"✉️ <b>Сообщение из бота</b>\nОт: {who} (id {uid})\n\n"
                                    f"{html.escape(text[:1500])}\n\nОтветьте на это сообщение — ответ уйдёт клиенту.",
                                    uid, user.username)
@@ -1590,10 +1607,10 @@ STAT_LINES = [
 def stats_sum(days: int) -> dict:
     """Сумма счётчиков за последние days дней (0 — за всё время)."""
     start = (datetime.now(TASHKENT).date() - timedelta(days=days - 1)).isoformat() if days else ""
-    keys = [k for k in memory["stats"] if k >= start]
+    keys = [k for k in memory["client_stats"] if k >= start]
     total: dict = {}
     for k in keys:
-        for name, n in memory["stats"][k].items():
+        for name, n in memory["client_stats"][k].items():
             total[name] = total.get(name, 0) + n
     return total
 
@@ -1602,6 +1619,8 @@ def stats_text(days: int) -> str:
     s = stats_sum(days)
     period = {1: "сегодня", 7: "7 дней", 30: "30 дней", 0: "всё время"}.get(days, f"{days} дн.")
     lines = [f"📊 <b>Статистика за {period}</b>"]
+    if memory.get("client_since"):
+        lines.append("Без тестовых аккаунтов с " + memory["client_since"])
     for title, key in STAT_LINES:
         lines.append(f"\n{title}" if key is None else f"• {title}: {s.get(key, 0)}")
     if s.get("new_chats"):
@@ -1622,8 +1641,8 @@ def panel_text() -> str:
     state = "⏸ на паузе" if memory["paused"] else "✅ работает"
     return (f"🛠 <b>Админ-панель</b>\n\nАвтоответчик: {state}\n"
             f"Сегодня: сообщений {s.get('msg_in', 0)}, ответов {s.get('replies', 0)}, лидов {s.get('leads', 0)}, "
-            f"заявок из меню {s.get('orders', 0)}\nЖдут вашего ответа: {len(waiting_owner)}, "
-            f"чеков на проверке: {len(memory['receipts'])}")
+            f"заявок из меню {s.get('orders', 0)}\nЖдут вашего ответа: {len(customer_questions())}, "
+            f"чеков на проверке: {len(customer_receipts())}")
 
 
 def panel_kb() -> InlineKeyboardMarkup:
@@ -1632,7 +1651,7 @@ def panel_kb() -> InlineKeyboardMarkup:
     return kb(
         [mini.button(BASE_URL, "Avenue Digital · Панель управления")],
         [btn("📊 Статистика", "a:st:1", BLUE), btn("📋 Лиды", "a:leads", GREEN)],
-        [btn(f"❓ Вопросы ({len(waiting_owner)})", "a:q"), btn(f"🛒 Заявки и чеки ({len(memory['receipts'])})", "a:orders")],
+        [btn(f"❓ Вопросы ({len(customer_questions())})", "a:q"), btn(f"🛒 Заявки и чеки ({len(customer_receipts())})", "a:orders")],
         [btn("👥 Аккаунты", "a:acc"), btn("🧠 Услуги", "a:svc")],
         [btn("💳 Реквизиты и контакт", "a:pay"), btn("🤖 Нейросеть", "a:ai")],
         [pause],
@@ -1649,7 +1668,7 @@ HOME = [btn("⬅️ Панель", "a:home")]
 
 
 def leads_screen():
-    rows = memory["leads_log"][-15:][::-1]
+    rows = [r for r in memory["leads_log"] if customer(r.get("chat"))][-15:][::-1]
     if not rows:
         return "📋 Лидов пока нет.", kb(HOME)
     lines = ["📋 <b>Последние лиды</b>"]
@@ -1661,11 +1680,11 @@ def leads_screen():
 
 
 def questions_screen():
-    if not waiting_owner:
+    if not customer_questions():
         return "❓ Сейчас никто не ждёт вашего ответа.", kb(HOME)
     lines = ["❓ <b>Ждут вашего ответа</b> (пока не ответите, бот в этих чатах молчит)"]
     rows = []
-    for chat_id, q in list(waiting_owner.items())[:15]:
+    for chat_id, q in list(customer_questions().items())[:15]:
         lines.append(f"• {html.escape(label(chat_id))}: {html.escape(q)}")
         rows.append([btn(f"✅ Закрыть: {label(chat_id)}"[:60], f"a:qd:{chat_id}", GREEN)])
     lines.append("\n«Закрыть» — бот снова отвечает в этом чате сам.")
@@ -1674,18 +1693,18 @@ def questions_screen():
 
 def orders_screen():
     lines = ["🛒 <b>Заявки из меню</b>"]
-    for o in memory["orders"][-10:][::-1]:
+    for o in customer_orders()[-10:][::-1]:
         who = html.escape(o.get("name", "")) + (f" @{o['username']}" if o.get("username") else "")
         lines.append(f"• {o.get('at', '')} {who} — {html.escape(o.get('what', ''))}")
     if len(lines) == 1:
         lines.append("пока нет")
     lines.append("\n🧾 <b>Чеки на проверке</b>")
     rows = []
-    for uid, r in list(memory["receipts"].items())[:10]:
+    for uid, r in list(customer_receipts().items())[:10]:
         lines.append(f"• {r.get('at', '')} {html.escape(r.get('name', ''))} (id {uid})")
         rows.append([btn(f"✅ {r.get('name', uid)}"[:40], f"a:rc:ok:{uid}", GREEN),
                      btn("❌ Отклонить", f"a:rc:no:{uid}", RED)])
-    if not memory["receipts"]:
+    if not customer_receipts():
         lines.append("нет")
     return "\n".join(lines), kb(*rows, HOME)
 
@@ -1889,7 +1908,7 @@ async def on_admin_button(cb: CallbackQuery):
         lang = user_lang(uid) or "ru"
         memory["receipts"].pop(str(uid), None)
         if ok:
-            bump("paid")
+            bump("paid", uid)
         try:
             await bot.send_message(uid, t(lang, "paid_ok" if ok else "paid_no"))
         except Exception:
@@ -2121,6 +2140,9 @@ async def on_shutdown():
 
 async def on_startup():
     await load_memory()
+    if not memory.get("client_since"):
+        memory["client_since"] = datetime.now(TASHKENT).strftime("%d.%m.%Y %H:%M")
+        mark_dirty()
     asyncio.create_task(lead_followup_loop())
     asyncio.create_task(memory_loop())
     await set_commands()
@@ -2154,18 +2176,18 @@ def mini_dashboard(days):
     counts = stats_sum(days)
     end = datetime.now(TASHKENT).date()
     week = [end - timedelta(days=i) for i in range(6, -1, -1)]
-    trend = [dict(date=d.strftime("%d.%m"), total=memory["stats"].get(d.isoformat(), {}).get("orders", 0))
+    trend = [dict(date=d.strftime("%d.%m"), total=memory["client_stats"].get(d.isoformat(), {}).get("orders", 0))
              for d in week]
-    return dict(trend=trend, stats={k: counts.get(k, 0) for k in ("msg_in", "replies", "leads", "orders", "paid", "bot_users")},
-                questions=len(waiting_owner), receipts=len(memory["receipts"]), paused=memory["paused"],
-                orders=[{k: o.get(k, "") for k in ("at", "name", "what")} for o in memory["orders"][-10:][::-1]])
+    return dict(since=memory.get("client_since",""), trend=trend, stats={k: counts.get(k, 0) for k in ("msg_in", "replies", "leads", "orders", "paid", "bot_users", "bot_messages", "price_views", "pay_views")},
+                questions=len(customer_questions()), receipts=len(customer_receipts()), paused=memory["paused"],
+                orders=[{k: o.get(k, "") for k in ("at", "name", "what")} for o in customer_orders()[-10:][::-1]])
 
 
 async def mini_open_screen(uid, key):
     if key == "payment" and uid != ADMIN_ID:
         if not user_lang(uid):
             set_user_lang(uid, "ru")
-        bump("pay_views")
+        bump("pay_views", uid)
         screen = shop_screen(user_lang(uid), "pay")
     elif uid == ADMIN_ID:
         screens = {"orders": orders_screen, "questions": questions_screen, "leads": leads_screen,

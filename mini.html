@@ -197,6 +197,16 @@ html:not([lang=ru]) .category strong{overflow-wrap:anywhere}
  html:not([lang=ru]) .category{gap:7px}
  html:not([lang=ru]) .category strong{font-size:15px}
 }
+#mailEntry{display:flex;align-items:center;justify-content:space-between;width:100%;background:#ecf0ff;color:#1937ce;border-radius:16px;text-align:left;padding:15px 16px;font-size:18px;font-weight:650;margin-bottom:16px}
+#mailEntry small{font-weight:400;color:#4c5785;font-size:13px;margin-top:2px}
+#mailing .row{justify-content:space-between}#mailing small,#cleanSince,#mailEntry small{display:block;line-height:1.4}
+#mailPeriods button{font-size:12px;white-space:nowrap}
+#mailData,#cleanSince{margin-top:14px}.mailStats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px 7px;margin:19px 0 12px}
+.mailStats strong{font-size:clamp(23px,7vw,34px);letter-spacing:-.05em}.mailStats>div:first-child{color:var(--blue)}
+.mailStats small{font-size:12px;overflow-wrap:anywhere}.mailRow{border-top:1px solid var(--line);padding:11px 0}
+.phase{font-size:13px;color:var(--mute)}.phase.done{color:#03724a}.phase.failed{color:#a12c1c}.phase.running{color:var(--blue)}
+.mailAccount{padding:13px;border-radius:14px;background:var(--wash);margin:9px 0}.mailAccount span{color:var(--blue);font-size:13px}
+.mailAccount small{margin-top:5px}.mailAccount progress{width:100%;height:6px;accent-color:var(--blue)}
 </style>
 </head>
 <body>
@@ -334,10 +344,11 @@ function field(parent,id,label,symbol,values,selected,change){
 function show(view){
  page=view;feedback();
  for(const section of document.querySelectorAll('main section'))section.hidden=section.id!==view;
- document.querySelectorAll('nav button').forEach(b=>b.setAttribute('aria-current',b.dataset.view===(view==='results'?'find':view)?'page':'false'));
+ document.querySelectorAll('nav button').forEach(b=>b.setAttribute('aria-current',b.dataset.view===(view==='results'?'find':view==='mailing'?'dashboard':view)?'page':'false'));
  window.scrollTo(0,0);
  if(view==='results'||view==='find')refresh();
  if(view==='orders')updatePanel(days);
+ if(view==='mailing')loadMail(mailRange);
 }
 function choose(n){
  limit=n;
@@ -427,11 +438,53 @@ function manage(parent,symbol,title,desc,key){
  card($(parent),symbol,title,desc,e=>submit(e.currentTarget,'manage',{screen:key}));
 }
 let days='1';
+let mailSeq=0, mailRange='1';
+async function loadMail(range){
+ const seq=++mailSeq, box=$('mailData');
+ mailRange=range;
+ for(const b of $('mailPeriods').children)b.setAttribute('aria-pressed',b.dataset.days===range);
+ box.replaceChildren();el('p',box,'intro','Загружаем отчёт…');
+ try{
+  const r=await api('mailing',{days:range});
+  if(seq!==mailSeq)return;
+  box.replaceChildren();
+  const stats=el('div',box,'mailStats');
+  for(const [label,n] of [['Приветствий',r.greetings],['В очереди',r.pending],['Напоминаний',r.followed],['Пропущено',r.skipped],['Ошибок',r.failed],['Без отложенной отправки',r.immediate]]){
+   const cell=el('div',stats);el('strong',cell,'',n);el('small',cell,'',label);
+  }
+  el('small',box,'','Приветствия по дате постановки. Очередь рассчитана по расписанию Telegram. Доставка не подтверждена.');
+  if(r.next)el('p',box,'','Ближайшее в выборке · '+r.next);
+  el('h2',box,'','Автопилот · '+r.day);
+  const names={pending:'Ожидает',running:'В работе',done:'Готово',retry:'Ждёт повтора',failed:'Не выполнено'};
+  for(const [k,label] of [['search','Поиск'],['plan','Список в канал'],['schedule','Приветствия']]){
+   const row=el('div',box,'row mailRow');el('span',row,'',label);
+   el('strong',row,'phase '+r.steps[k],names[r.steps[k]]||'Нет данных');
+  }
+  if(r.channelDay)el('small',box,'','Канал · '+r.channelDay+' · сообщений '+r.published+' из '+r.parts+' · заведений в списке '+r.leads);
+  else el('small',box,'','Публикаций по новой схеме пока нет.');
+  el('h2',box,'','Аккаунты');
+  el('small',box,'',r.searchDay?'Последний поиск · '+r.searchDay+(r.refresh?' · повторная проверка':' · новые запросы'):'Подробности появятся после первого поиска с новым отчётом.');
+  for(const [i,a] of r.rows.entries()){
+   const card=el('div',box,'mailAccount'), row=el('div',card,'row');
+   el('strong',row,'',i?a.name:'Основной');el('span',row,'','Приветствий · '+a.greetings);
+   if(a.done!=null){
+    el('small',card,'','Запросы '+a.done+' из '+a.planned+' · каналов '+a.channels+' · профилей '+a.users);
+    if(a.planned){const bar=el('progress',card);bar.max=a.planned;bar.value=a.done}
+    if(a.until)el('small',card,'','Пауза в этом поиске до '+a.until);
+   }
+  }
+  if(r.lastCheck)el('small',box,'','Обход чатов · '+r.lastCheck+' · ошибок '+r.checkErrors);
+  el('small',box,'','Обновлено '+r.asOf+' · Ташкент');
+ }catch(e){
+  if(seq===mailSeq)box.textContent='Не удалось получить отчёт. Нажмите «Обновить» через минуту.';
+ }
+}
 function drawPanel(panel){
+ $('cleanSince').textContent=panel.since?'Без тестовых аккаунтов с '+panel.since+' · Ташкент':'';
  $('live').textContent=panel.paused?'На паузе':'Работает';
  $('live').classList.toggle('off',panel.paused);
  $('metrics').replaceChildren();
- for(const [key,name] of Object.entries({msg_in:'Сообщений',replies:'Ответов',leads:'Лидов',bot_users:'Посетителей',orders:'Заявок',paid:'Оплат'})){
+ for(const [key,name] of Object.entries({msg_in:'В личке',replies:'Ответов',leads:'Лидов',bot_users:'Посетителей',orders:'Заявок',paid:'Оплат',bot_messages:'В чат бота',price_views:'Просмотров цен',pay_views:'К оплате'})){
   const cell=el('div',$('metrics'));el('strong',cell,'',panel.stats[key]||0);el('small',cell,'',name);
  }
  for(const id of ['inbox','requests','queue','tools'])$(id).replaceChildren();
@@ -466,8 +519,10 @@ async function updatePanel(d){
 }
 function setupAdmin(){
  state=data.state;
+ $('mailReload').onclick=()=>loadMail(mailRange);
  for(const [d,t] of [['1','Сегодня'],['7','7 дней'],['30','30 дней'],['0','Всё время']]){
   const b=el('button',$('periods'),'',t);b.dataset.days=d;b.onclick=()=>updatePanel(d);
+  const mb=el('button',$('mailPeriods'),'',d==='0'?'Всё время':t);mb.dataset.days=d;mb.onclick=()=>loadMail(d);
  }
  drawPanel(data.panel);
  for(const [id,symbol,name] of [['settings','tune','Панель и автоответчик'],['buttons','grid','Кнопки меню клиента'],['details','card','Реквизиты и контакт'],['ai','botIcon','Нейросеть'],['accounts','team','Аккаунты']]){
@@ -549,7 +604,7 @@ async function init(){
  sections=admin?{dashboard:['grid','Обзор'],orders:['list','Заявки'],find:['search','Поиск'],settings:['tune','Настройки']}:
  {home:['homeIcon',ui.home],services:['grid',ui.services],works:['case',ui.works],pay:['card',ui.pay]};
  for(const section of document.querySelectorAll('main section')){
-  if(!sections[section.id]&&!(admin&&section.id==='results'))section.remove();
+  if(!sections[section.id]&&!(admin&&['results','mailing'].includes(section.id)))section.remove();
  }
  if(data.demo){
   const label=el('div',document.body,'demo-label');
@@ -563,7 +618,7 @@ async function init(){
  for(const b of document.querySelectorAll('[data-go]'))b.onclick=()=>show(b.dataset.go);
  if(!admin&&(url.get('plan')==='once'||Object.hasOwn(data.items.landing.deals,url.get('plan'))))plan=url.get('plan');
  if(admin)setupAdmin();else setupShop(requested);
- show(admin?(['find','results'].includes(tool)?tool:'dashboard'):(requested?'pay':['services','works'].includes(url.get('view'))?url.get('view'):'home'));
+ show(admin?(['find','results','mailing'].includes(tool)?tool:'dashboard'):(requested?'pay':['services','works'].includes(url.get('view'))?url.get('view'):'home'));
 }
 init().catch(e=>feedback(e.message));
 </script>

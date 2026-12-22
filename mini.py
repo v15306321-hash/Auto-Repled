@@ -239,6 +239,15 @@ def register(app, search, token, order, dashboard, public, open_screen, user_lan
                 result = dict(message=await order(user, label))
             elif not admin:
                 raise web.HTTPForbidden()
+            elif action == "mailing":
+                import mailing_panel
+                if body.get("days") not in ("1", "7", "30", "0"):
+                    raise web.HTTPBadRequest()
+                try:
+                    result = await mailing_panel.report(int(body["days"]))
+                except Exception as exc:
+                    logging.warning("Mailing panel unavailable: %s", type(exc).__name__)
+                    raise web.HTTPServiceUnavailable()
             elif action == "dashboard":
                 if body.get("days") not in ("1", "7", "30", "0"):
                     raise web.HTTPBadRequest()
