@@ -118,11 +118,12 @@ class FailureTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             pilot, runner, _, sent, clock, _ = make(tmp, {"finder.py": [(1, "Traceback")]})
             self.assertEqual(pilot.tick(), "retry:search")
-            self.assertEqual(pilot.tick(), "done:plan")           # пока ждём повтор, идёт следующий шаг
-            self.assertEqual(pilot.tick(), "done:schedule")
             self.assertEqual(pilot.tick(), "idle")
+            self.assertEqual(runner.calls, ["finder.py"])
             clock.advance(minutes=11)
             self.assertEqual(pilot.tick(), "done:search")
+            self.assertEqual(pilot.tick(), "done:plan")
+            self.assertEqual(pilot.tick(), "done:schedule")
             self.assertEqual(pilot.tick(), "summary")
             self.assertEqual(len(sent), 1)
 
@@ -137,7 +138,8 @@ class FailureTests(unittest.TestCase):
             self.assertEqual(state.status("search"), "failed")
             self.assertEqual(runner.calls.count("finder.py"), 3)
             self.assertTrue(any("не получился" in s for s in sent))
-            self.assertEqual(state.status("schedule"), "done")    # приветствия всё равно поставлены
+            self.assertEqual(state.status("schedule"), "failed")
+            self.assertNotIn("outreach.py", runner.calls)
 
     def test_hang_counts_as_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -165,11 +167,10 @@ class FailureTests(unittest.TestCase):
 
 
 class BusyZoneTests(unittest.TestCase):
-    def test_search_waits_during_followup_hours_but_greetings_do_not(self):
+    def test_all_steps_wait_during_followup_hours(self):
         with tempfile.TemporaryDirectory() as tmp:
             pilot, runner, org, sent, clock, _ = make(tmp, clock=Clock(h=12, mi=30))
-            self.assertEqual(pilot.tick(), "done:plan")
-            self.assertEqual(pilot.tick(), "done:schedule")
+            self.assertEqual(runner.calls, [])
             self.assertEqual(pilot.tick(), "idle")                # поиск ждёт, раскладка работает
             self.assertTrue(org.running)
             self.assertEqual(sent, [])                            # итог дня ещё рано
@@ -196,9 +197,9 @@ class ExternalRunTests(unittest.TestCase):
             self.assertEqual(runner.calls, [])
             self.assertTrue(org.running)                          # чужому шагу ничего не выключаем
             running.clear()                                       # ручной поиск закончился
-            self.assertEqual(pilot.tick(), "done-external:search")
+            self.assertEqual(pilot.tick(), "done:search")
             self.assertEqual(pilot.tick(), "done:plan")           # дальше автопилот идёт сам
-            self.assertEqual(runner.calls, ["outreach.py"])       # поиск повторно не запускался
+            self.assertEqual(runner.calls, ["finder.py", "outreach.py"])
 
 
 class OrganizerTests(unittest.TestCase):

@@ -47,13 +47,17 @@ def load(state):
     with state.path.open("rb") as f:
         state.queries_done=set(ijson.items(f,"queries_done.item"))
         f.seek(0)
+        state.daily=next(ijson.items(f,"daily"),None)
+        f.seek(0)
         for key,row in ijson.kvitems(f,"candidates"):
             state.candidates[key]=Candidate(native(row),state.spool)
     return state
 
 def write(state,path):
     with path.open("w",encoding="utf8") as f:
-        f.write('{"queries_done":')
+        f.write('{"daily":')
+        json.dump(getattr(state,"daily",None),f,ensure_ascii=False)
+        f.write(',"queries_done":')
         json.dump(sorted(state.queries_done),f,ensure_ascii=False)
         f.write(',"candidates":{')
         for index,(key,row) in enumerate(state.candidates.items()):

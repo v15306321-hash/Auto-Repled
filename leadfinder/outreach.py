@@ -784,6 +784,48 @@ async def cmd_login(_args) -> None:
     await client.disconnect()
 
 
+async def publish(client, directory, state, header, chunks, ids, day):
+    from cloud_guard import guard
+    from fsutil import write_text_atomic
+    from channel_report import destination
+    chat = await destination(client)
+    path = directory / "channel_delivery.json"
+    queue = json.loads(path.read_text("utf8")) if path.exists() else {}
+    if queue.get("day") != day:
+        queue = dict(day=day, channel=chat.id, parts=[header]+chunks, ids=ids, sent=0)
+        write_text_atomic(path, json.dumps(queue,ensure_ascii=False))
+    if queue["channel"] != chat.id:
+        raise ValueError("Channel changed during publication")
+    parts = queue["parts"]
+    while queue["sent"] < len(parts):
+        i = queue["sent"]
+        marker = f'#LF_{day.replace("-", "")}_{i+1}_{len(parts)}'
+        message = marker+"\n"+parts[i]
+        if queue.get("retry_at",0) > datetime.now(rules.TASHKENT).timestamp():
+            raise RuntimeError("Report channel cooldown")
+        guard()
+        if queue.get("pending") == i:
+            recent = await client.get_messages(chat,limit=100)
+            if not any((m.raw_text or "").strip() == message.strip() for m in recent):
+                raise RuntimeError("Unconfirmed report delivery, review before retry")
+        else:
+            queue["pending"] = i
+            write_text_atomic(path, json.dumps(queue,ensure_ascii=False))
+            try:
+                await client.send_message(chat,message,parse_mode=None,link_preview=False)
+            except errors.FloodWaitError as exc:
+                queue.pop("pending")
+                queue["retry_at"] = datetime.now(rules.TASHKENT).timestamp()+exc.seconds+2
+                write_text_atomic(path, json.dumps(queue,ensure_ascii=False))
+                raise
+        queue.pop("pending",None)
+        queue["sent"] += 1
+        write_text_atomic(path, json.dumps(queue,ensure_ascii=False))
+    for key in queue["ids"]:
+        state.saved[key] = day
+    state.save()
+    return len(queue["ids"])
+
 async def cmd_plan(args) -> None:
     state = finder.State(DATA / "state.json").load()
     st = OutreachState(DATA / "outreach.json").load()
@@ -796,8 +838,20 @@ async def cmd_plan(args) -> None:
     try:
         if not await client.is_user_authorized():
             sys.exit("Сначала выполните вход: python outreach.py login")
-        await send_to_saved(client, items, st, resend=args.resend, phone_items=stats["phone_only"],
-                            header=search_note(DATA / "last_search.json"))
+        import os, channel_report
+        day = os.environ.get("LF_SEARCH_DAY") or datetime.now(rules.TASHKENT).date().isoformat()
+        result = json.loads((DATA / "last_search.json").read_text("utf8"))
+        fresh = [it for it in items if args.resend or it["id"] not in st.saved]
+        phones = [it for it in stats["phone_only"] if args.resend or it["id"] not in st.saved]
+        header = channel_report.summary(result, day, len(fresh), len(phones))
+        chunks = []
+        if fresh:
+            chunks += saved_messages(["Юзер для связи"] + [saved_line(it) for it in fresh], limit=1900)
+        if phones:
+            chunks += saved_messages(["Только телефон"] + [phone_line(it) for it in phones], limit=1900)
+        count = await publish(client, DATA, st, header, chunks,
+                                             [it["id"] for it in fresh+phones], day)
+        log.info("В канал отправлено заведений: %d", count)
     finally:
         st.save()
         await client.disconnect()

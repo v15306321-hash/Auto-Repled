@@ -1,4 +1,4 @@
-"""Автопилот: каждый новый день сам запускает поиск, список в «Избранное» и приветствия,
+"""Автопилот: каждый новый день сам запускает поиск, список в канал и приветствия,
 а между этими шагами держит включённой раскладку чатов и живые напоминания.
 
 Запуск: python autopilot.py            (работает, пока ноутбук включён; лишний запуск сам закроется)
@@ -9,10 +9,10 @@
 
 Что делает за день (время Ташкента, новый день начинается в 00:00):
   1. поиск       finder.py run на всех четырёх аккаунтах
-  2. список      outreach.py plan: новые заведения в «Избранное»
+  2. список      outreach.py plan: новые заведения и отчёт в канал
   3. приветствия outreach.py schedule: до 25 штук с основного аккаунта в отложенные сообщения
 Каждый шаг идёт отдельным процессом. Упал или завис шаг: повтор через 10 минут, после трёх неудач
-сообщение в «Избранное» и переход к следующему шагу. Пока идёт шаг, раскладка чатов выключена
+служебное уведомление. Незавершённый поиск блокирует публикацию. Пока идёт шаг, раскладка чатов выключена
 (у неё и у шага один и тот же вход в Telegram), потом включается снова.
 Тяжёлый поиск не начинается с 11:45 до 15:40: в это время раскладка отправляет живые напоминания.
 """
@@ -50,8 +50,8 @@ OLD_STOP_FILE = "autopilot.stop"                # эту просьбу пони
 BUSY_FROM, BUSY_TO = (11, 45), (15, 40)         # в это время поиск не начинаем: идут напоминания
 
 STAGES = [
-    ("search", "поиск", ["finder.py", "run", "--sessions", ACCOUNTS], 4 * 3600),
-    ("plan", "список в «Избранное»", ["outreach.py", "plan"], 3600),
+    ("search", "поиск", ["finder.py", "run", "--sessions", ACCOUNTS], 10 * 3600),
+    ("plan", "список в канал", ["outreach.py", "plan"], 3600),
     ("schedule", "приветствия", ["outreach.py", "schedule", "--accounts", "leadfinder", "--days", "1",
                                  "--daily-limit", str(DAILY_LIMIT), "--send"], 2 * 3600),
 ]
@@ -289,11 +289,13 @@ class Autopilot:
         for key, label, cmd, timeout in STAGES:
             if self.state.status(key) in ("done", "failed"):
                 continue
+            if key != "search" and self.state.status("search") != "done":
+                return None
             wait = self.state.retry_at(key)
             if wait and now < wait:
-                continue
+                return None
             if key == "search" and in_busy_zone(now):
-                continue
+                return None
             return key, label, cmd, timeout
         return None
 
@@ -322,12 +324,7 @@ class Autopilot:
             return "wait:" + key
         if self.state.stages.get(key, {}).get("external"):    # он шёл не от нас и закончился
             self.state.update(key, external=False)
-            if key == "search":                               # долгий поиск не повторяем
-                self.state.update(key, status="done", finished=self.clock().isoformat())
-                log.info("Шаг «%s» выполнен вне автопилота, повторять не нужно", label)
-                return "done-external:" + key
-            # список и приветствия выполняем всё равно: вручную мог быть только пробный показ без отправки,
-            # а обработанных клиентов эти шаги пропускают и дневной лимит учитывают
+            # Процесс мог завершиться с ошибкой. Возобновляем свой сохранённый пакет.
         if os.getenv("LF_EPOCH"):
             from cloud_store import check
             check()
@@ -354,8 +351,11 @@ class Autopilot:
         why = "завис (таймаут)" if code == -1 else f"ошибка (код {code})"
         if attempt >= MAX_ATTEMPTS:
             self.state.update(key, status="failed", retry_at=None)
+            if key == "search":
+                self.state.update("plan", status="failed", reason="search")
+                self.state.update("schedule", status="failed", reason="search")
             self.notifier.post(f"⚠️ Автопилот: шаг «{label}» не получился {attempt} раза подряд: {why}. "
-                               "Иду дальше, завтра попробую снова.")
+                               "Проверьте журнал выполнения.")
             return "failed:" + key
         self.state.update(key, status="retry", retry_at=(self.clock() + timedelta(minutes=RETRY_MINUTES)).isoformat())
         log.warning("Шаг «%s»: %s, повтор через %d мин", label, why, RETRY_MINUTES)
@@ -421,6 +421,7 @@ def run_forever(dry_run: bool = False) -> None:
     organizer = Organizer(busy=lambda: external_running(ORGANIZER))
 
     def runner(cmd: list[str], timeout: float, log_path: Path) -> tuple[int, str]:
+        os.environ["LF_SEARCH_DAY"] = state.day
         return run_command(cmd, timeout, log_path, stop=paused.exists)
 
     pilot = Autopilot(state, organizer, Notifier(DATA / "autopilot_pending.json"), runner,

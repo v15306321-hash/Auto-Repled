@@ -81,6 +81,7 @@ class State:
                 import cloud_state
                 return cloud_state.load(self)
             raw = json.loads(self.path.read_text(encoding="utf-8"))
+            self.daily = raw.get("daily")
             self.queries_done = set(raw.get("queries_done", []))
             self.candidates = raw.get("candidates", {})
         return self
@@ -99,7 +100,7 @@ class State:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(
-            json.dumps({"queries_done": sorted(self.queries_done), "candidates": self.candidates},
+            json.dumps({"queries_done": sorted(self.queries_done), "candidates": self.candidates, "daily": getattr(self, "daily", None)},
                        ensure_ascii=False),
             encoding="utf-8",
         )
@@ -294,7 +295,8 @@ def todo_for_run(queries: list[tuple[str, str, str]], done: set[str], limit: int
 
 
 async def discover(client, state: State, queries, with_accounts: bool = True) -> None:
-    todo = [q for q in queries if q[0] not in state.queries_done]
+    progress = getattr(state, "progress", None)
+    todo = queries if progress is not None else [q for q in queries if q[0] not in state.queries_done]
     log.info("Поисковых запросов: %d, ещё не выполнено: %d", len(queries), len(todo))
     for i, (q, niche, city) in enumerate(todo, 1):
         res = await tg_call(client, functions.contacts.SearchRequest(q=q, limit=100))
@@ -303,6 +305,10 @@ async def discover(client, state: State, queries, with_accounts: bool = True) ->
         if with_accounts:
             added_us = sum(add_user(state, u, q, niche, city) for u in getattr(res, "users", None) or [])
         state.queries_done.add(q)
+        if progress is not None:
+            progress["done"] += 1
+            progress["channels"] += added_ch
+            progress["users"] += added_us
         if i % 10 == 0 or i == len(todo):
             state.save()
             chans = sum(1 for c in state.candidates.values() if c["kind"] == "channel")
@@ -516,22 +522,33 @@ async def cmd_run(args) -> None:
     sessions = session_names(getattr(args, "sessions", None))
     queries = todo_for_run(build_queries(cities, niches), state.queries_done,
                            args.max_queries or config.SEARCH_QUERIES_PER_RUN)
+    import daily
+    day = os.getenv("LF_SEARCH_DAY")
+    batch = daily.begin(state, day, sessions, build_queries(cities, niches),
+                        args.max_queries or config.SEARCH_QUERIES_PER_RUN) if day else None
+    if batch:
+        queries = [q for row in batch["rows"].values() for q in row["tasks"][row["done"]:]]
     by_country: dict[str, int] = {}
     for q in queries:
         name = config.COUNTRIES.get(config.country_of(q[2]), {}).get("name", "?")
         by_country[name] = by_country.get(name, 0) + 1
-    log.info("Новых запросов на этот запуск: %d (%s)", len(queries),
+    log.info("Запросов на этот запуск: %d (%s)", len(queries),
              ", ".join(f"{k} — {v}" for k, v in by_country.items()) or "все уже выполнены")
     used: list[str] = []                       # кто из аккаунтов закончил свою часть: пойдёт в шапку «Избранного»
     broken: dict[str, Exception] = {}
     worked = False
     for n, name in enumerate(sessions, 1):
-        # Аккаунты ищут по очереди, с перерывом. Невыполненные запросы делятся поровну между теми,
-        # кто ещё не искал: что не успел один, достанется следующим.
+        # Автопилот закрепляет задания на день. У ручного запуска остаётся динамическое распределение.
+        row = batch["rows"][name] if batch else None
+        if row and not daily.eligible(row):
+            continue
+        state.progress = row
         client = make_client(name)
         try:
             await client.connect()
             if not await client.is_user_authorized():
+                if row:
+                    raise RuntimeError("Session unauthorized")
                 log.warning("Вход %s не выполнен (python finder.py login --session %s), пропускаю.", name, name)
                 continue
             if worked:
@@ -542,6 +559,8 @@ async def cmd_run(args) -> None:
             worked = True
             todo = [q for q in queries if q[0] not in state.queries_done]
             share = todo[:math.ceil(len(todo) / (len(sessions) - n + 1))]
+            if row:
+                share = row["tasks"][row["done"]:]
             log.info("Аккаунт %d из %d: %s, запросов на него: %d", n, len(sessions), name, len(share))
             known = set(state.candidates)
             try:
@@ -557,20 +576,35 @@ async def cmd_run(args) -> None:
             finally:
                 mark_owner(state, known, name)
             used.append(name)
-            fsutil.write_text_atomic(DATA / "last_search.json", json.dumps({"accounts": used}))
+            if row:
+                row["status"] = "done"
+            else:
+                fsutil.write_text_atomic(DATA / "last_search.json", json.dumps({"accounts": used}))
         except FloodTooLong as e:
+            if row:
+                daily.pause(row, e.seconds)
             log.warning("%s. Прогресс сохранён.%s", e,
                         " Передаю поиск следующему аккаунту." if n < len(sessions) else
                         " Запустите команду ещё раз позже.")
         except Exception as e:                 # один сломанный аккаунт не должен отменять поиск остальных
+            if row:
+                row["status"] = "error"
             broken[name] = e
             log.warning("Аккаунт %s: поиск не удался (%s: %s). Иду дальше.", name, type(e).__name__, e)
         finally:
+            if row:
+                row["ended"] = daily.now().isoformat()
+                print("LF search", name, row["status"], row["done"], "/", len(row["tasks"]), flush=True)
             state.save(force=True)
             try:
                 await client.disconnect()
             except Exception as e:
                 log.warning("Аккаунт %s: не удалось отключиться (%s)", name, type(e).__name__)
+    if batch:
+        result = daily.finish(batch)
+        do_report(state, niches, cities, args)
+        fsutil.write_text_atomic(DATA / "last_search.json", json.dumps(result))
+        return
     if broken and not used:                    # не сработал никто: это неудача, автопилот повторит
         raise next(iter(broken.values()))
     if not worked:

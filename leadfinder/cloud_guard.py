@@ -34,6 +34,14 @@ async def preflight():
             if not await asyncio.wait_for(client.is_user_authorized(),10):
                 raise RuntimeError("Authorization unavailable for "+name)
             print("LF authorized",name,flush=True)
+            if name == "outreach":
+                import channel_report
+                try:
+                    await asyncio.wait_for(channel_report.destination(client),15)
+                    print("LF channel posting allowed",flush=True)
+                except Exception as exc:
+                    reason = str(exc) if isinstance(exc,(PermissionError,ValueError)) else type(exc).__name__
+                    print("LF channel check failed",reason,flush=True)
         finally:
             await client.disconnect()
     path=cloud_store.ROOT/"startup.json"
