@@ -1,0 +1,133 @@
+"""All Telegram and model traffic is mocked."""
+import unittest
+import os
+from unittest.mock import AsyncMock, patch
+from collections import defaultdict, deque
+from types import SimpleNamespace as NS
+import sales_dialog as sales
+
+
+class Dialogue(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        with patch.dict(os.environ, BOT_TOKEN="11111:dummy", GEMINI_API_KEY="dummy",
+                        BASE_URL="https://example.org", ADMIN_ID="123", CLIENT_STATS_EXCLUDE="123,456"):
+            import bot
+        self.b = bot
+        self.cid = 3456
+        self.api = AsyncMock()
+        fixtures = dict(memory={}, history=defaultdict(lambda:deque(maxlen=20)), bot=self.api,
+                        owner_id=AsyncMock(return_value=123), ask_model=AsyncMock(),
+                        mark_read=AsyncMock(), save_memory=AsyncMock(), handed_off=set(),
+                        awaiting_example=set(), notified_leads=set(), paused_until={}, leads={},
+                        waiting_owner={}, client_names={}, client_labels={}, PORTFOLIO={})
+        for k,v in fixtures.items():
+            p = patch.object(bot,k,v)
+            p.start()
+            self.addCleanup(p.stop)
+        bot.ensure_memory()
+        self.h = bot.history[self.cid]
+
+    async def say(self, message, *answers):
+        self.h.append(dict(role="user",content=message))
+        self.b.ask_model.side_effect = list(answers)
+        start = len(self.api.send_message.await_args_list)
+        await self.b.reply(self.cid,"biz")
+        return [x.args[1] for x in self.api.send_message.await_args_list[start:] if x.args[0]==self.cid]
+
+    async def test_name_does_not_imply_location(self):
+        self.h.append(dict(role="assistant",content="Здравствуйте"))
+        await self.say("Добрый день","Как могу к вам обращаться? [NAME]")
+        msg, = await self.say("Арман", "Делаю сайты для заведений Ташкента. Вам интересно?",
+                             "Я Влад, занимаюсь сайтами. Чем вы занимаетесь? [DETAIL]")
+        self.assertNotIn("Ташкент", msg)
+        self.assertNotIn("заведений", msg)
+        self.assertEqual(msg.count("?"),1)
+        self.assertEqual(await self.say("У нас производство мебели"),[])
+        self.assertIn(self.cid,self.b.handed_off)
+        self.assertIn(self.cid,self.b.memory["handed_off"])
+        self.assertEqual(self.api.send_message.await_args.args[0],123)
+
+    async def test_hookah_offer_show_handoff(self):
+        await self.say("Я Антон, у нас кальянная", "Показать вариант с бронированием столиков? [OFFER]")
+        self.h.clear()  # no transcript after restart
+        msg, = await self.say("Да", "Можно адаптировать бронь или сделать свой дизайн. Вам важнее бронь или афиша? [DETAIL]")
+        self.assertIn("17onsloane.com",msg)
+        self.assertIn("syonlounge.co.uk",msg)
+        self.assertNotIn("t.me",msg)
+        self.assertNotIn("наша работа",msg.lower())
+        self.assertEqual(await self.say("Бронь и выбор зала"),[])
+        self.assertIn(self.cid,self.b.handed_off)
+        self.assertNotIn(self.cid,self.b.leads)
+
+    async def test_untrusted_output_never_sent(self):
+        result=await self.say("Покажите пример для кальянной","Наш проект https://bad.example? [LEAD:food]",
+                              "Наша работа пользуется хорошим спросом. Подойдёт?")
+        self.assertEqual(result,[])
+        self.assertIn(self.cid,self.b.handed_off)
+
+    async def test_exact_portfolio_on_clarification(self):
+        await self.say("Покажите пример сайта", "В какой сфере вы работаете? [DETAIL]")
+        msg, = await self.say("Магазин одежды", "Для вещей можно добавить фильтр по размерам. Какие фильтры нужны вам?")
+        self.assertIn("AvenueDigital/36",msg)
+        self.assertNotIn("AvenueDigital/45",msg)
+        self.assertEqual(await self.say("Хочу по размеру. Сколько стоит?", "Лендинг зависит от объёма. [READY]"),
+                         ["Лендинг зависит от объёма."])
+        self.assertIn(self.cid,self.b.handed_off)
+
+    async def test_refusal(self):
+        self.assertEqual(await self.say("Спасибо, не надо"),[])
+        self.b.ask_model.assert_not_awaited()
+        self.api.send_message.assert_not_awaited()
+        self.assertIn(self.cid,self.b.handed_off)
+
+    async def test_approval_and_unknown(self):
+        result=await self.say("У меня кальянная, я директор", "Как насчёт сайта? [LEAD:food]",
+                              "Хотите, чтобы гости могли бронировать места? [DETAIL]")
+        self.assertEqual(len(result),1)
+        self.assertNotIn("https",result[0])
+        self.assertNotIn("[",result[0])
+
+    async def test_race(self):
+        async def interrupt(*args):
+            self.b.memory["paused"] = True
+            return "Какой сайт нужен?"
+        self.b.ask_model=interrupt
+        self.h.append(dict(role="user",content="Добрый вечер"))
+        await self.b.reply(self.cid,"biz")
+        self.api.send_message.assert_not_awaited()
+
+    async def test_request_bot_not_website(self):
+        msg, = await self.say("У нас кондитерская, покажите пример бота",
+                              "В Mini App заказ можно передавать сразу на кухню. Как принимаете заказы сейчас?")
+        self.assertIn("AvenueDigital/45",msg)
+
+    async def test_external_uz(self):
+        msg, = await self.say("Stomatologiya uchun sayt namunasini ko'rsating",
+                              "Sizga ham onlayn yozilish kerakmi? [DETAIL] [UZ]")
+        self.assertIn("hellotend.com",msg)
+        self.assertNotIn("наша работа",msg.lower())
+        self.assertIn("Boshqa",msg)
+
+    def test_selection(self):
+        for text,expected in [("Кальянная с кафе","hookah"),("Стоматологическая клиника","dental"),
+                              ("Врач в клинике","clinic"),("Кофейня","coffee"),("кальянная и отель","unclear"),
+                              ("Мы не кальянная","unclear"),("Номер телефона",""),("Магазин телефонов","phones")]:
+            self.assertEqual(sales.sector(text),expected)
+        self.assertIsNone(sales.example("other","site",{"other":"https://example.org"}))
+        self.assertIsNone(sales.example("hookah","bot",{}))
+        self.assertFalse(sales.example("bakery","site",{}).own)
+        self.assertFalse(sales.example("hookah","site",{"hookah_site":"https://t.me/AvenueDigital/45"}).own)
+        self.assertFalse(sales.wants_demo("пришлите прайс"))
+        self.assertNotIn("Ташкента",self.b.customer_prompt("ru"))
+
+    async def test_only_own(self):
+        self.assertEqual(await self.say("У нас кальянная. Покажите только ваши работы"),[])
+        self.assertIn(self.cid,self.b.handed_off)
+        self.b.ask_model.assert_not_awaited()
+
+    async def test_missing_example(self):
+        msg, = await self.say("Покажите пример бота для стоматологии",
+                              "Готового примера под такую задачу пока нет. Что ближе, свой дизайн или адаптация знакомого решения? [DETAIL]")
+        self.assertNotIn("https",msg)
+        self.assertEqual(await self.say("Свой дизайн, запись по врачам"),[])
+        self.assertIn(self.cid,self.b.handed_off)
