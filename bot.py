@@ -2121,9 +2121,9 @@ async def set_commands():
         if ADMIN_ID:
             await bot.set_my_commands([
                 BotCommand(command="mini", description="Панель управления Avenue Digital"),
-                BotCommand(command="search", description="Поиск · /search tashkent food 5"),
+                BotCommand(command="search", description="Тема · /search almaty food 30"),
                 BotCommand(command="status", description="Проверить поиск"),
-                BotCommand(command="cancel", description="Остановить поиск"),
+                BotCommand(command="cancel", description="Снять приоритет"),
                 BotCommand(command="admin", description="Админ-панель"),
                 BotCommand(command="stats", description="Статистика за сегодня"),
                 BotCommand(command="start", description="Панель или меню клиента"),

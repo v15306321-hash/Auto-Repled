@@ -38,6 +38,9 @@ def summary(data, day, users, phones):
         lines.extend(["", f"{name} · {status}{times}",
                       f'Запросы {r["done"]}/{r["planned"]} · попыток {r["attempts"]}',
                       f'Новые каналы {r["channels"]} · профили {r["users"]}'])
+    topic = data.get("topic")
+    if topic:
+        lines.append(f'Приоритет · {topic["city"]} · {topic["niche"]} · {topic["done"]}/{topic["limit"]}')
     if total > done:
         lines.append(f"Из-за ограничений пропущено запросов: {total-done}")
     lines.extend(["", f"Новых заведений в списке: {users+phones}",

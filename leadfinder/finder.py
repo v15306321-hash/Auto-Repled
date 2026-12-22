@@ -298,7 +298,16 @@ async def discover(client, state: State, queries, with_accounts: bool = True) ->
     progress = getattr(state, "progress", None)
     todo = queries if progress is not None else [q for q in queries if q[0] not in state.queries_done]
     log.info("Поисковых запросов: %d, ещё не выполнено: %d", len(queries), len(todo))
+    live = progress is not None and os.getenv("LF_EPOCH")
+    choice = None
+    if live:
+        import priority
     for i, (q, niche, city) in enumerate(todo, 1):
+        topic_id = None
+        if live:
+            if (i-1) % 5 == 0 or i == len(todo):
+                choice = priority.poll(state.daily)
+            (q,niche,city),topic_id = priority.pick(state.daily,progress,choice)
         res = await tg_call(client, functions.contacts.SearchRequest(q=q, limit=100))
         added_ch = sum(add_channel(state, ch, q, niche, city) for ch in getattr(res, "chats", None) or [])
         added_us = 0
@@ -309,6 +318,13 @@ async def discover(client, state: State, queries, with_accounts: bool = True) ->
             progress["done"] += 1
             progress["channels"] += added_ch
             progress["users"] += added_us
+            if topic_id:
+                counts = state.daily.setdefault("topics",{})
+                counts[topic_id] = counts.get(topic_id,0)+1
+                if counts[topic_id] == choice["limit"]:
+                    state.save(force=True)
+                    priority.poll(state.daily)
+                    choice = None
         if i % 10 == 0 or i == len(todo):
             state.save()
             chans = sum(1 for c in state.candidates.values() if c["kind"] == "channel")
@@ -596,12 +612,19 @@ async def cmd_run(args) -> None:
                 row["ended"] = daily.now().isoformat()
                 print("LF search", name, row["status"], row["done"], "/", len(row["tasks"]), flush=True)
             state.save(force=True)
+            if batch and os.getenv("LF_EPOCH"):
+                import priority
+                priority.poll(batch)
             try:
                 await client.disconnect()
             except Exception as e:
                 log.warning("Аккаунт %s: не удалось отключиться (%s)", name, type(e).__name__)
     if batch:
         result = daily.finish(batch)
+        if os.getenv("LF_EPOCH"):
+            import priority
+            choice = priority.poll(batch)
+            result["topic"] = priority.describe(choice, {"counts":batch.get("topics",{})})
         do_report(state, niches, cities, args)
         fsutil.write_text_atomic(DATA / "last_search.json", json.dumps(result))
         return

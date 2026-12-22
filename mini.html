@@ -207,6 +207,11 @@ html:not([lang=ru]) .category strong{overflow-wrap:anywhere}
 .phase{font-size:13px;color:var(--mute)}.phase.done{color:#03724a}.phase.failed{color:#a12c1c}.phase.running{color:var(--blue)}
 .mailAccount{padding:13px;border-radius:14px;background:var(--wash);margin:9px 0}.mailAccount span{color:var(--blue);font-size:13px}
 .mailAccount small{margin-top:5px}.mailAccount progress{width:100%;height:6px;accent-color:var(--blue)}
+#topicBox{background:var(--wash);border-radius:16px;padding:14px;margin-top:14px}
+#topicBox strong,#topicBox small{display:block}#topicBox small{margin-top:6px}
+#customCount{margin-top:12px;justify-content:space-between;gap:10px}
+#topicCount{width:85px;font:inherit;font-weight:600;text-align:center;background:white;color:var(--ink);border:1px solid var(--line);border-radius:12px;padding:9px 4px}
+#run:disabled{opacity:.55}
 </style>
 </head>
 <body>
@@ -346,39 +351,48 @@ function show(view){
  for(const section of document.querySelectorAll('main section'))section.hidden=section.id!==view;
  document.querySelectorAll('nav button').forEach(b=>b.setAttribute('aria-current',b.dataset.view===(view==='results'?'find':view==='mailing'?'dashboard':view)?'page':'false'));
  window.scrollTo(0,0);
+ clearTimeout(timer);
  if(view==='results'||view==='find')refresh();
  if(view==='orders')updatePanel(days);
  if(view==='mailing')loadMail(mailRange);
 }
 function choose(n){
- limit=n;
- for(const b of $('limits').children)b.setAttribute('aria-pressed',b.textContent===n);
- $('depth').textContent='Проверим до '+(+n*10)+' каналов. Если найдём лиды, пришлём таблицу в Telegram. Сообщения каналам не отправляем.';
+ limit=String(n);$('topicCount').value=limit;
+ for(const b of $('limits').children)b.setAttribute('aria-pressed',b.textContent===limit);
+ const remaining=state.remaining??2400;
+ $('depth').textContent='До '+(limit||0)+' запросов из '+remaining+' доступных. Один запрос — одна поисковая фраза. Лимиты Telegram могут сократить результат.';
+ $('run').disabled=!state.day||!Number.isInteger(+limit)||+limit<1||+limit>remaining;
 }
 function render(){
- const running=state.phase==='running';
- $('run').innerHTML=running?'Посмотреть ход поиска':icon('search')+'Запустить поиск';
- $('again').className='primary'+(running?' stop':'');
- $('again').textContent=running?'Остановить поиск':'Новый поиск';
- const report=$('report');report.replaceChildren();$('leads').replaceChildren();
- const box=el('div',report,'status'+(running?' busy':''));
- el('div',box,'tile').innerHTML=icon(running?'loop':'list');
- el('h2',box,'',({idle:'Пока нет результатов',running:'Поиск идёт',done:'Поиск завершён',stopped:'Поиск остановлен',error:'Поиск не завершён'})[state.phase]);
- el('p',box,'',state.message||'Задайте город и нишу, чтобы найти первые каналы.');
- for(const row of state.leads||[]){
-  const link=el('a',$('leads'),'lead');
-  if(/^@[a-zA-Z0-9_]+$/.test(row.handle)){link.href='https://t.me/'+row.handle.slice(1);link.target='_blank';link.rel='noopener'}
-  const copy=el('span',link,'copy');el('strong',copy,'',row.title);el('small',copy,'',row.handle+' · Подписчики: '+row.subs+' · Постов за 30 дней: '+row.posts_30d);
-  if(link.href)el('span',link).innerHTML=icon('arrow');
+ const selected=state.selected,running=state.phase==='running',when=state.tomorrow?'завтра':'сегодня';
+ const title=state.day?(state.tomorrow?'Сегодня поиск завершён':'Сегодня · Ташкент'):'Проверяем автопилот…';
+ const box=$('topicBox');box.replaceChildren();
+ el('strong',box,'',title);
+ if(state.day){
+  el('small',box,'','План на '+when+' · '+state.day+' · осталось до '+state.remaining+' из '+state.budget);
+  if(selected)el('small',box,'',state.message);
+  if(state.previous)el('small',box,'','Сегодня · '+state.previous.city+' · '+state.previous.niche+' · '+state.previous.done+'/'+state.previous.limit);
  }
+ $('run').textContent=(running?'Заменить тему на ':'Задать тему на ')+when;
+ $('again').className='primary'+(running?' stop':'');
+ $('again').textContent=running?'Снять приоритет':'Выбрать тему';
+ const panel=$('report');panel.replaceChildren();
+ const status=el('div',panel,'status');
+ el('h2',status,'',!state.day?'Загрузка…':running?'Тема принята':state.phase==='done'?'Тема выполнена':'Автоматический поиск');
+ el('p',status,'',state.message||'');
+ if(state.day)el('p',status,'',state.day+' · по Ташкенту. Итоги будут в канале после завершения поиска.');
+ if(running)el('small',status,'','Изменения вступят в силу в ближайшей группе запросов. Снятие приоритета не остановит автопилот.');
+ choose(limit);
 }
 async function refresh(action='status',fields={}){
  const current=++sequence;clearTimeout(timer);
  try{
-  const next=await api(action,fields);if(current!==sequence)return;
-  state=next;render();if(action==='search' && page==='find')show('results');
+  const next=await api(action,{...fields,day:state.day});if(current!==sequence)return;
+  state=next;render();
+  if(action==='search'&&page==='find')show('results');
+  if(action==='cancel')feedback('Приоритет снят. Автопилот продолжает работу.',true);
  }catch(e){if(current===sequence)feedback(e.message)}
- finally{if(current===sequence&&state.phase==='running')timer=setTimeout(()=>refresh(),4500)}
+ finally{if(current===sequence&&(page==='find'||page==='results')&&!state.tomorrow)timer=setTimeout(()=>refresh(),30000)}
 }
 function categoryIcon(category){
  return document.querySelector('#home [data-category="'+category+'"] img').cloneNode(false);
@@ -506,7 +520,7 @@ function drawPanel(panel){
   el('strong',c,'',o.name+' · '+o.at);el('small',c,'',o.what);
  }
  manage('tools','team','Входящие лиды','Клиенты, которые проявили интерес','leads');
- card($('tools'),'search','Поиск клиентов','LeadFinder · Публичные каналы',()=>show('find'));
+ card($('tools'),'search','Тема поиска','Приоритет для автопилота',()=>show('find'));
  for(const b of $('periods').children)b.setAttribute('aria-pressed',b.dataset.days===days);
 }
 let panelRequest=0;
@@ -532,11 +546,12 @@ function setupAdmin(){
  field($('filters'),'city','Город','pin',data.cities,state.city||'tashkent');
  field($('filters'),'niche','Ниша','case',data.niches,state.niche||'food');
  for(const n of ['5','15','30'])el('button',$('limits'),'',n).onclick=()=>choose(n);
+ $('topicCount').oninput=()=>choose($('topicCount').value);
  choose(state.limit||'5');render();
  $('run').onclick=async()=>{
-  if(state.phase==='running')return show('results');
+  if(!state.day||$('run').disabled)return;
   $('run').disabled=true;feedback();
-  await refresh('search',{city:$('city').value,niche:$('niche').value,limit});$('run').disabled=false;
+  await refresh('search',{city:$('city').value,niche:$('niche').value,limit});choose(limit);
  };
  $('again').onclick=()=>state.phase==='running'?refresh('cancel'):show('find');
 }

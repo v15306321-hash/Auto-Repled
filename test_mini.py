@@ -240,6 +240,16 @@ class TestMini(AioHTTPTestCase):
         self.order.assert_not_awaited()
         self.assertEqual((await (await self.post(43, "init")).json())["lang"], "ru")
 
+    async def test_priority_access(self):
+        with patch.dict(os.environ,LF_MODE="live"),patch("leadfinder.priority.request",return_value={"day":"2026-12-23"}) as select:
+            args=dict(city="almaty",niche="food",limit="17",day="2026-12-23")
+            self.assertEqual((await self.post(42,"search",**args)).status,403)
+            self.assertEqual((await self.post(OWNER,"search")).status,400)
+            select.assert_not_called()
+            self.assertEqual((await self.post(OWNER,"search",**args)).status,200)
+            select.assert_called_once_with("search",city="almaty",niche="food",limit="17",date="2026-12-23")
+            self.assertIsNone(self.search.task)
+
     async def test_commands(self):
         with patch.dict(os.environ, {k: "mock" for k in mini.SECRETS}):
             self.assertIn("/search", await self.search.command("search", None))

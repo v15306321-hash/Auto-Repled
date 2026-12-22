@@ -21,16 +21,18 @@
 <div id="controls"></div>
 </section>
 <section id="find" hidden>
-<div class="hero"><div><span class="eyebrow">LeadFinder</span><h1>Поиск<br>клиентов</h1></div><img src="/mini/assets/compass.png" alt=""></div>
-<p class="intro">Найдите активные каналы бизнеса без сайта и бота.</p>
-<h2>Параметры поиска</h2>
+<div class="hero"><div><span class="eyebrow">LeadFinder</span><h1>Тема<br>поиска</h1></div><img src="/mini/assets/compass.png" alt=""></div>
+<p class="intro">Сначала автопилот проверит выбранную тему, затем продолжит обычный поиск в пределах дневного лимита.</p>
+<div id="topicBox" aria-live="polite"></div>
+<h2>Город и ниша</h2>
 <div id="filters"></div>
 <h2>Число запросов</h2><div class="count" id="limits"></div>
+<label class="row" id="customCount">Своё количество<input id="topicCount" type="number" inputmode="numeric" min="1" max="2400" step="1" value="5"></label>
 <div class="note"><svg class="icon"><use href="#info"/></svg><span id="depth"></span></div>
 <button class="primary" id="run"></button>
-<button class="aux" data-go="results">Последние результаты<svg class="icon" aria-hidden="true"><use href="#forward"/></svg></button>
+<button class="aux" data-go="results">Статус задания<svg class="icon" aria-hidden="true"><use href="#forward"/></svg></button>
 </section>
-<section id="results" hidden><button class="aux" data-go="find"><svg class="icon" aria-hidden="true"><use href="#back"/></svg>Параметры поиска</button><h1>Результаты</h1><div id="report" aria-live="polite"></div><button class="primary" id="again"></button><div id="leads"></div></section>
+<section id="results" hidden><button class="aux" data-go="find"><svg class="icon" aria-hidden="true"><use href="#back"/></svg>К теме поиска</button><h1>Автопилот</h1><div id="report" aria-live="polite"></div><button class="primary" id="again"></button><div id="leads"></div></section>
 
 <section id="mailing" hidden>
 <button class="aux" data-go="dashboard"><svg class="icon"><use href="#back"/></svg>К обзору</button>

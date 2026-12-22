@@ -38,7 +38,9 @@ class DailyTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     daily.finish(same)
                 nxt=daily.begin(fresh,"2026-12-24",NAMES,TASKS,8)
-                self.assertEqual(nxt["rows"]["leadfinder"]["tasks"][0][0],"8")
+                current = {x[0] for r in same["rows"].values() for x in r["tasks"]}
+                following = {x[0] for r in nxt["rows"].values() for x in r["tasks"]}
+                self.assertEqual(len(current | following),12)
                 self.assertFalse(daily.eligible(nxt["rows"]["acc2"]))
             finally:
                 fresh.spool.close()

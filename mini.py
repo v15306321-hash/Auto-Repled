@@ -165,7 +165,28 @@ class Search:
         except Exception:
             logging.exception("LeadFinder notification failed")
 
+    async def priority(self,action,**params):
+        from leadfinder import priority
+        try:
+            return await asyncio.to_thread(priority.request,action,**params)
+        except ValueError:
+            raise
+        except Exception as exc:
+            logging.warning("Priority unavailable: %s",type(exc).__name__)
+            raise ValueError("Не удалось связаться с автопилотом. Повторите позже.") from None
+
     async def command(self, command, args):
+        if os.getenv("LF_MODE") == "live":
+            if command == "search":
+                parts = (args or "").lower().split()
+                if len(parts) not in (2,3):
+                    return "Задайте тему в /mini или /search almaty food 30. /cancel снимает только тему."
+                current = await self.priority("status")
+                if current["tomorrow"]:
+                    return "Сегодня поиск завершён. Приоритет на завтра можно задать в /mini."
+                return (await self.priority("search",city=parts[0],niche=parts[1],
+                                            limit=parts[2] if len(parts)==3 else "5",date=current["day"]))["message"]
+            return (await self.priority("cancel" if command=="cancel" else "status"))["message"]
         if command == "search":
             parts = (args or "").lower().split()
             if not parts:
@@ -239,6 +260,11 @@ def register(app, search, token, order, dashboard, public, open_screen, user_lan
                 result = dict(message=await order(user, label))
             elif not admin:
                 raise web.HTTPForbidden()
+            elif action in ("search","status","cancel") and os.getenv("LF_MODE")=="live":
+                if action != "status" and not body.get("day"):
+                    raise ValueError("Переоткройте Mini App, чтобы выбрать дату поиска.")
+                result = await search.priority(action,city=body.get("city"),niche=body.get("niche"),
+                                               limit=body.get("limit"),date=body.get("day"))
             elif action == "mailing":
                 import mailing_panel
                 if body.get("days") not in ("1", "7", "30", "0"):

@@ -13,13 +13,18 @@ def begin(state, day, names, catalog, limit):
         return prev
     fresh = [q for q in catalog if q[0] not in state.queries_done]
     cursor = prev.get("cursor", 0)
-    pool = fresh
+    import random
+    pool = list(fresh)
+    random.Random(day).shuffle(pool)
     if not fresh and catalog:
         cursor %= len(catalog)
-        pool = catalog[cursor:] + catalog[:cursor]
+        mixed = list(catalog)
+        random.Random('Leadfinder rotation v1').shuffle(mixed)
+        pool = mixed[cursor:] + mixed[:cursor]
     batch = pool[:limit] if limit else pool
     if not fresh:
         cursor += len(batch)
+    random.Random(day).shuffle(batch)
     rows = {}
     for i, name in enumerate(names):
         count = (len(batch) + len(names) - i - 1) // (len(names) - i)
