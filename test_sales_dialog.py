@@ -15,6 +15,12 @@ class Dialogue(unittest.IsolatedAsyncioTestCase):
         self.b = bot
         self.cid = 3456
         self.api = AsyncMock()
+        self.api.id = 45890
+        bot.demo_library._cache.clear()
+        self.api.send_media_group.return_value = [NS(video=NS(file_id=str(i))) for i in range(3)]
+        self.loader = patch.object(bot.demo_library,"load",return_value=["aaa","bbb","ccc"])
+        self.mock_load = self.loader.start()
+        self.addCleanup(self.loader.stop)
         fixtures = dict(memory={}, history=defaultdict(lambda:deque(maxlen=20)), bot=self.api,
                         owner_id=AsyncMock(return_value=123), ask_model=AsyncMock(),
                         mark_read=AsyncMock(), save_memory=AsyncMock(), handed_off=set(),
@@ -31,7 +37,15 @@ class Dialogue(unittest.IsolatedAsyncioTestCase):
         self.h.append(dict(role="user",content=message))
         self.b.ask_model.side_effect = list(answers)
         start = len(self.api.send_message.await_args_list)
+        old = self.api.send_media_group.await_count
         await self.b.reply(self.cid,"biz")
+        if self.api.send_media_group.await_count > old:
+            group = self.api.send_media_group.await_args.kwargs
+            self.assertEqual(len(group["media"]),3)
+            self.assertEqual(group["business_connection_id"],"biz")
+            self.assertEqual(group["chat_id"],self.cid)
+            self.assertTrue(all(m.supports_streaming for m in group["media"]))
+            return [group["media"][0].caption]
         return [x.args[1] for x in self.api.send_message.await_args_list[start:] if x.args[0]==self.cid]
 
     async def test_name_does_not_imply_location(self):
@@ -51,8 +65,8 @@ class Dialogue(unittest.IsolatedAsyncioTestCase):
         await self.say("Я Антон, у нас кальянная", "Показать вариант с бронированием столиков? [OFFER]")
         self.h.clear()  # no transcript after restart
         msg, = await self.say("Да", "Можно адаптировать бронь или сделать свой дизайн. Вам важнее бронь или афиша? [DETAIL]")
-        self.assertIn("17onsloane.com",msg)
-        self.assertIn("syonlounge.co.uk",msg)
+        self.mock_load.assert_called_once_with("hookah")
+        self.assertNotIn("http",msg)
         self.assertNotIn("t.me",msg)
         self.assertNotIn("наша работа",msg.lower())
         self.assertEqual(await self.say("Бронь и выбор зала"),[])
@@ -68,11 +82,13 @@ class Dialogue(unittest.IsolatedAsyncioTestCase):
     async def test_exact_portfolio_on_clarification(self):
         await self.say("Покажите пример сайта", "В какой сфере вы работаете? [DETAIL]")
         msg, = await self.say("Магазин одежды", "Для вещей можно добавить фильтр по размерам. Какие фильтры нужны вам?")
-        self.assertIn("AvenueDigital/36",msg)
+        self.mock_load.assert_called_once_with("clothes")
+        self.assertNotIn("http",msg)
         self.assertNotIn("AvenueDigital/45",msg)
-        self.assertEqual(await self.say("Хочу по размеру. Сколько стоит?", "Лендинг зависит от объёма. [READY]"),
-                         ["Лендинг зависит от объёма."])
-        self.assertIn(self.cid,self.b.handed_off)
+        answer, = await self.say("Хочу по размеру. Сколько стоит?")
+        self.assertIn("дизайн",answer)
+        self.assertNotIn("$",answer)
+        self.assertNotIn(self.cid,self.b.handed_off)
 
     async def test_refusal(self):
         self.assertEqual(await self.say("Спасибо, не надо"),[])
@@ -104,9 +120,10 @@ class Dialogue(unittest.IsolatedAsyncioTestCase):
     async def test_external_uz(self):
         msg, = await self.say("Stomatologiya uchun sayt namunasini ko'rsating",
                               "Sizga ham onlayn yozilish kerakmi? [DETAIL] [UZ]")
-        self.assertIn("hellotend.com",msg)
+        self.mock_load.assert_called_once_with("dental")
+        self.assertNotIn("http",msg)
         self.assertNotIn("наша работа",msg.lower())
-        self.assertIn("Boshqa",msg)
+        self.assertIn("uchta",msg)
 
     def test_selection(self):
         for text,expected in [("Кальянная с кафе","hookah"),("Стоматологическая клиника","dental"),
@@ -131,3 +148,90 @@ class Dialogue(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("https",msg)
         self.assertEqual(await self.say("Свой дизайн, запись по врачам"),[])
         self.assertIn(self.cid,self.b.handed_off)
+
+    async def test_template_only_after_choice(self):
+        self.h.append(dict(role="assistant",content="Здравствуйте"))
+        m, = await self.say("Сколько стоит лендинг?")
+        self.assertEqual(m.count("?"),1)
+        self.assertNotRegex(m, r"[0-9$]")
+        self.h.clear()
+        next_msg, = await self.say("Авторский дизайн мне не важен, подойдёт шаблон")
+        self.assertIn(self.b.pricing.service("landing","ru")["once"],next_msg)
+        self.assertNotIn("390",next_msg)
+        self.b.ask_model.assert_not_awaited()
+        self.assertEqual(await self.say("Форма обратной связи"),[])
+        self.assertIn(self.cid,self.b.handed_off)
+
+    async def test_customer_reference_and_manual_price(self):
+        await self.say("Какой у вас прайс на сайты?")
+        reply, = await self.say("Как вот здесь https://example.com")
+        self.assertIn("позже",reply)
+        self.assertNotRegex(reply,r"[0-9$]")
+        self.assertIn(self.cid,self.b.handed_off)
+        self.assertIn("стоимость",self.api.send_message.await_args.args[1])
+
+    async def test_custom_estimate(self):
+        await self.say("Сколько стоит сайт?")
+        reply, = await self.say("Доверяю вам, придумайте сами")
+        self.assertIn("позже",reply)
+        self.assertIn(self.cid,self.b.memory["handed_off"])
+
+    async def test_no_unasked_numbers(self):
+        self.h.append(dict(role="assistant",content="Здравствуйте"))
+        reply, = await self.say("Я Иван","Лендинг от $130. Хотите?", "Каким бизнесом вы занимаетесь?")
+        self.assertNotIn("130",reply)
+        self.assertNotIn("$130", self.b.ask_model.await_args.args[1])
+
+    async def test_only_ours_correct(self):
+        msg, = await self.say("Покажите только ваши работы для магазина одежды","У нас есть каталог. А какие фильтры нужны вам?")
+        self.assertIn("AvenueDigital/36",msg)
+        self.api.send_media_group.assert_not_awaited()
+
+    async def test_no_partial_video(self):
+        self.mock_load.side_effect = ValueError("absent")
+        self.assertEqual(await self.say("Покажите примеры для кальянной","Что вам ближе?"),[])
+        self.api.send_media_group.assert_not_awaited()
+        self.assertIn(self.cid,self.b.handed_off)
+
+
+    async def test_short_answers(self):
+        await self.say("Сколько стоит сайт?")
+        msg, = await self.say("Готовый")
+        self.assertIn("одна страница",msg)
+        msg, = await self.say("Одна страница")
+        self.assertIn(self.b.pricing.service("landing","ru")["once"],msg)
+        self.b.ask_model.assert_not_awaited()
+
+    async def test_client_has_example(self):
+        await self.say("А сколько стоит лендинг?")
+        msg, = await self.say("У меня есть пример")
+        self.assertIn("скриншот",msg)
+        self.assertIn(self.cid,self.b.handed_off)
+        self.api.send_media_group.assert_not_awaited()
+
+    async def test_refusal_overrides_design(self):
+        self.assertEqual(await self.say("Не надо шаблон, больше не пишите"),[])
+        self.assertIn(self.cid,self.b.handed_off)
+        self.api.send_message.assert_not_awaited()
+
+    def test_scope(self):
+        self.assertEqual(len(sales.VIDEO_NICHES),15)
+        q = self.b.quote
+        for text in ("давайте свой вариант","придумайте сами","второй","по моему макету"):
+            self.assertEqual(q.decision(text,{"design":"choose"},"site"),"custom")
+        self.assertEqual(q.decision("Из чего состоит сайт?",{},"site"),"")
+        self.assertEqual(q.decision("Шаблон или авторский дизайн?",{},"site"),"choose")
+        self.assertEqual(q.decision("Второй",{"shown":True},"site"),"custom")
+
+    async def test_album_price_combined(self):
+        msg, = await self.say("У нас отель. Покажите видео и сколько стоит лендинг?", "Какой стиль вам ближе? [DETAIL]")
+        self.mock_load.assert_called_once_with("hotel")
+        self.assertNotRegex(msg,r"[$0-9]|http")
+        self.assertIn("дизайн",msg)
+        msg, = await self.say("готовый")
+        self.assertIn(self.b.pricing.service("landing","ru")["once"],msg)
+
+    async def test_design_question_is_not_choice(self):
+        msg, = await self.say("Сколько стоит лендинг и что такое шаблон?")
+        self.assertNotRegex(msg,r"[$0-9]")
+        self.assertEqual(self.b.memory["sales_state"][str(self.cid)]["stage"],"design")

@@ -32,6 +32,8 @@ import bot_texts as tx
 import mini
 import pricing
 import sales_dialog as sales
+import quote_flow as quote
+import demo_library
 
 logging.basicConfig(level=logging.INFO)
 
@@ -432,10 +434,11 @@ async def on_message(message: Message):
     if chat_id in handed_off:
         logging.info("Чат %s (%s): передан вам — бот молчит", chat_id, label(chat_id))
         return
-    if (chat_id in awaiting_example or memory["sales_state"].get(str(chat_id), {}).get("stage") == "detail") and (is_example_media(message) or has_link(text)):
-        cancel_pending(chat_id)
-        await hand_off(message.business_connection_id, chat_id)
-        return
+    state = memory["sales_state"].get(str(chat_id), {})
+    if (chat_id in awaiting_example or state.get("stage") in ("detail", "design", "format")) and is_example_media(message):
+        # Batch a photo/file and its caption. The owner will inspect the content.
+        history[chat_id][-1]["content"] += " [REFERENCE_FILE]"
+        text = text or "[REFERENCE_FILE]"
 
     if chat_id in waiting_owner:
         logging.info("Чат %s (%s): ждём ваш ответ — бот молчит", chat_id, label(chat_id))
@@ -709,12 +712,44 @@ async def reply_later(chat_id: int, conn_id: str):
             pending.pop(chat_id, None)
 
 
+async def design_reply(chat_id, conn_id, raw, previous, choice, kind, lang, niche, product, latest, cold):
+    answer = quote.message(choice, kind, lang, user_lang(chat_id), latest)
+    if memory["paused"] or chat_id in handed_off or time.time() < paused_until.get(chat_id,0):
+        return
+    await mark_read(conn_id, chat_id)
+    if (memory["paused"] or chat_id in handed_off or list(history[chat_id]) != raw
+            or time.time() < paused_until.get(chat_id,0)):
+        return
+    try:
+        await bot.send_message(chat_id, answer, business_connection_id=conn_id, disable_web_page_preview=True)
+    except Exception as exc:
+        if bot_paused_error(exc):
+            paused_until[chat_id] = time.time() + PAUSE_MINUTES * 60
+            return
+        await hand_off(conn_id, chat_id, "review")
+        return
+    history[chat_id].append({"role":"assistant", "content":answer})
+    bump("replies",chat_id)
+    if choice == "custom":
+        await hand_off(conn_id,chat_id,"estimate")
+        return
+    stage = "design" if choice == "choose" else "detail" if kind else "format"
+    memory["sales_state"][str(chat_id)] = dict(previous, stage=stage, lang=lang, cold=cold,
+        design=choice if stage != "detail" else "", niche=niche, product=product, service=kind)
+    while len(memory["sales_state"]) > 500:
+        memory["sales_state"].pop(next(iter(memory["sales_state"])))
+    mark_dirty()
+    await save_memory()
+
+
 async def reply(chat_id: int, conn_id: str):
     raw = list(history[chat_id])
 
     # Если первая реплика в истории — ваша, значит диалог начали именно вы (холодный контакт),
     # а не клиент. Для модели это важный контекст, но сама история для API должна начинаться
     # с реплики клиента — поэтому выносим это отдельной строкой в системный промпт.
+    previous = memory["sales_state"].get(str(chat_id), {})
+    cold = bool(previous.get("cold") or chat_id in client_chats or raw and raw[0]["role"] == "assistant")
     system_prompt = customer_prompt(user_lang(chat_id)) + extra_prompt()
     if raw and raw[0]["role"] == "assistant":
         system_prompt += (
@@ -738,17 +773,44 @@ async def reply(chat_id: int, conn_id: str):
         return
 
     key = str(chat_id)
-    previous = memory["sales_state"].get(key, {})
     action, niche, product, latest = sales.turn(msgs, previous, client_names.get(chat_id))
-    if action in ("stop", "handoff"):
+    lang = quote.language(latest, previous.get("lang") or user_lang(chat_id))
+    kind = quote.service(latest, previous)
+    design_context = bool(previous.get("design") or previous.get("shown") or
+                          previous.get("stage") == "detail" or chat_id in awaiting_example)
+    has_reference = design_context and (has_link(latest) or "[REFERENCE_FILE]" in latest)
+    choice = quote.decision(latest, previous, product, has_reference)
+    if action == "stop" and sales.refusal(re.sub(r"не (?:нужно|надо)\s+(?:авторск|индивидуальн|шаблон)", "", latest, flags=re.I)):
+        await hand_off(conn_id, chat_id, "stop")
+        return
+    if previous.get("design") == choice == "choose" and action == "reply":
+        await hand_off(conn_id,chat_id,"handoff")
+        return
+    if choice and (action not in ("show", "clarify") or has_reference or (not sales.wants_demo(latest) and previous.get("stage") != "niche")) and not re.search(
+            r"скидк|договор|позвон|свяжитесь|встрет|оплат[ау] частями", latest, re.I):
+        await design_reply(chat_id, conn_id, raw, previous, choice, kind, lang, niche, product, latest, cold)
+        return
+    if previous.get("design") == "choose" and action == "reply" and not sales.request(latest):
+        await hand_off(conn_id,chat_id,"handoff")
+        return
+    if action in ("stop","handoff"):
         await hand_off(conn_id, chat_id, action)
         return
-    item = sales.example(niche, product, PORTFOLIO) if action == "show" else None
+    only_ours = bool(re.search(r"только ваш|исключительно ваш|не (?:нужны )?чуж|only your|faqat siz",latest,re.I))
+    item = sales.example(niche, product, PORTFOLIO, own_only=only_ours) if action == "show" else None
+    hold_prices = product != "bot" or cold
+    if hold_prices:
+        system_prompt = re.sub(r"Стоимость ориентировочная.*?Когда нужен сам Влад:",
+            "Не называй никаких сумм или сроков. Обсуждаем задачу и дизайн.\nКогда нужен сам Влад:",
+            system_prompt, flags=re.S)
+        system_prompt = re.sub(r"Дизайн и стоимость «от»:.*?Как вести беседу:",
+            "Для своей разработки сначала выясни предпочтения, стоимость рассчитает Влад.\nКак вести беседу:",
+            system_prompt, flags=re.S)
     if action == "clarify" and previous.get("stage") == "niche":
         await hand_off(conn_id, chat_id, "no_match")
         return
     if (action in ("show","clarify","alternative") and not (item and item.own)
-            and re.search(r"только ваш|исключительно ваш|не (?:нужны )?чуж|only your|faqat siz",latest,re.I)):
+            and only_ours):
         await hand_off(conn_id, chat_id, "no_match")
         return
     if action == "show" and not item:
@@ -803,7 +865,7 @@ async def reply(chat_id: int, conn_id: str):
         # The model never selects URLs or sectors. Unrecognized tags fail validation too.
         final = not item and action == "reply" and (ready or previous.get("stage") == "detail")
         questions = len(re.findall(r"[?？]", answer))
-        if sales.valid(answer, item, niche) and ((final and not questions) or
+        if (not hold_prices or not quote.AMOUNT.search(answer)) and sales.valid(answer, item, niche) and ((final and not questions) or
                 (not final and questions == 1 and answer.endswith(("?", "？")))):
             break
         if revision == 0:
@@ -815,15 +877,19 @@ async def reply(chat_id: int, conn_id: str):
         await hand_off(conn_id, chat_id, "review")
         return
 
+    album = bool(item and not item.own)
     if item:
-        language = "uz" if uz else "en" if en else "ru"
-        prefix = {"ru": ("Наша работа", "Для ориентира · сторонний сайт"),
-                  "uz": ("Bizning ishimiz", "Boshqa kompaniyaning sayti"),
-                  "en": ("Our work", "External example")}[language][not item.own]
-        links = f"{prefix} · {item.name} — {item.url}"
-        if niche == "hookah" and not item.own:
-            links += "\nSyon Lounge — https://syonlounge.co.uk/"
-        answer = f"{links}\n\n{answer}"
+        language = "uz" if uz else "en" if en else lang
+        if album:
+            prefix = {"ru":"Три сторонних сайта для ориентира", "uz":"Namuna uchun uchta boshqa sayt",
+                      "en":"Three external sites for inspiration"}[language]
+            answer = f"{prefix}\n\n{answer}"
+        else:
+            prefix = {"ru":"Наша работа", "uz":"Bizning ishimiz", "en":"Our work"}[language]
+            answer = f"{prefix} · {item.name} — {item.url}\n\n{answer}"
+    album_quote = album and choice == "choose"
+    if album_quote:
+        answer = f"{prefix}\n\n{quote.message('choose', kind, lang)}"
     is_lead = item is not None and chat_id not in notified_leads
     # Пока модель думала, владелец мог сам ответить
     if memory["paused"] or time.time() < paused_until.get(chat_id, 0) or chat_id in handed_off:
@@ -834,8 +900,19 @@ async def reply(chat_id: int, conn_id: str):
     if memory["paused"] or chat_id in handed_off or list(history[chat_id]) != raw:
         return
     try:
-        await bot.send_message(chat_id, answer, business_connection_id=conn_id, disable_web_page_preview=True)
+        if album:
+            active = lambda: (not memory["paused"] and chat_id not in handed_off
+                              and time.time() >= paused_until.get(chat_id, 0)
+                              and list(history[chat_id]) == raw)
+            if not await demo_library.send(bot, conn_id, chat_id, niche, answer, active):
+                return
+        else:
+            await bot.send_message(chat_id, answer, business_connection_id=conn_id, disable_web_page_preview=True)
     except Exception as e:
+        if album and not bot_paused_error(e):
+            logging.warning("Видеообзор недоступен (%s)", type(e).__name__)
+            await hand_off(conn_id, chat_id, "videos")
+            return
         if not bot_paused_error(e):
             raise
         # Вы нажали «Приостановить» на панели бота в этом чате — Telegram не даёт боту писать.
@@ -862,7 +939,7 @@ async def reply(chat_id: int, conn_id: str):
         elif name_only or re.search(r"как (?:вас зовут|.*обращаться)", answer, re.I):
             stage = "name"
     memory["sales_state"].pop(key, None)
-    memory["sales_state"][key] = dict(stage=stage, niche=niche, product=product,
+    memory["sales_state"][key] = dict(stage="design" if album_quote else stage, design="choose" if album_quote else "", niche=niche, product=product, lang=lang, cold=cold, service=kind,
         shown=bool(item or previous.get("shown")), awaiting=chat_id in awaiting_example)
     while len(memory["sales_state"]) > 500:
         memory["sales_state"].pop(next(iter(memory["sales_state"])))
@@ -949,6 +1026,8 @@ async def hand_off(conn_id: str, chat_id: int, reason="design") -> None:
     label = client_labels.get(chat_id, f"клиент из чата {chat_id}")
     why = {"design": "прислал пример или вложение", "handoff": "уточнил задачу",
            "no_match": "попросил пример, но подходящей работы или сайта нет в подборке",
+           "estimate": "выбрал индивидуальный дизайн. Нужно оценить задачу и сообщить стоимость",
+           "videos": "запросил обзор. Проверьте доставку трёх видео и ответьте вручную",
            "review": "ждёт ответа, автоматический вариант не прошёл проверку"}[reason]
     link = f"https://t.me/{label[1:]}" if label.startswith("@") else f"tg://user?id={chat_id}"
     try:

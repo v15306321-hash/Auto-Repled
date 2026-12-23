@@ -21,21 +21,8 @@ PATTERNS = {
     "language": r"языков\w+\s+школ\w*|(?:курсы|школа)\s+(?:английского|языков)|language\s+school|ingliz\s+tili",
 }
 
-# Title, URL, factual design cue. Facts are hints to the writer, not canned replies.
-SITES = {
-    "hookah": ("17 on Sloane", "https://www.17onsloane.com/", "терраса, время работы и быстрый переход к бронированию"),
-    "bakery": ("Magnolia Bakery", "https://www.magnoliabakery.com/", "выбор десертов с фотографиями"),
-    "coffee": ("Starbucks", "https://www.starbucks.com/menu", "меню по категориям напитков"),
-    "restaurant": ("Dishoom", "https://www.dishoom.com/", "выбор ресторана и бронирование"),
-    "dental": ("Tend Dental", "https://www.hellotend.com/", "услуги, выбор клиники и запись"),
-    "clinic": ("One Medical", "https://www.onemedical.com/", "поиск медицинского центра и врача"),
-    "fitness": ("Equinox", "https://www.equinox.com/", "выбор клуба и занятий"),
-    "hotel": ("The Hoxton", "https://thehoxton.com/", "выбор отеля и бронирование номера"),
-    "beauty": ("TONI&GUY", "https://www.toniguy.com/", "поиск салона и услуг"),
-    "auto": ("Midas", "https://www.midas.com/", "выбор услуги и ближайшего сервиса"),
-    "wash": ("Tidal Wave Auto Spa", "https://www.tidalwaveautospa.com/", "поиск мойки и выбор абонемента"),
-    "language": ("EF", "https://www.ef.com/wwen/", "выбор языка и программы обучения"),
-}
+# External examples are reviewed video sets. Never put their URLs in the chat.
+VIDEO_NICHES = frozenset(PATTERNS)
 WORK = {
     "clothes": ("URBAN", 36, "сайт", "каталог одежды с размерами и корзиной"),
     "phones": ("TELEFON.UZB", 42, "сайт", "каталог подержанных смартфонов с характеристиками"),
@@ -52,7 +39,9 @@ class Example:
     own: bool
 
 
-def example(niche, product, overrides):
+def example(niche, product, overrides, own_only=False):
+    if product == "site" and niche in VIDEO_NICHES and not own_only:
+        return Example("Видеообзоры", "", "", False)
     # Custom portfolio posts must be explicitly mapped to the exact sector and format.
     override = overrides.get(niche + "_" + product)
     if not override and niche in WORK and product == ("bot" if niche == "bakery" else "site"):
@@ -66,8 +55,6 @@ def example(niche, product, overrides):
         title, post, kind, hint = WORK[niche]
         if (kind == "бот") == (product == "bot"):
             return Example(title, f"https://t.me/AvenueDigital/{post}", hint, True)
-    if product == "site" and niche in SITES:
-        return Example(*SITES[niche], False)
     return None
 
 
@@ -87,12 +74,15 @@ def request(text):
 
 
 def wants_demo(text):
-    if re.search(r"\b(?:без примеров|не (?:хочу|нужны?) пример|прайс|реквизиты)\b", text, re.I):
+    if re.search(r"(?:у меня|у нас|пришлю|свой|наш|вот) (?:есть )?(?:пример|вариант|макет|референс)|хочу свой вариант",text,re.I):
+        return False
+    if re.search(r"\b(?:без примеров|не (?:хочу|нужны?) пример\w*|реквизиты)\b", text, re.I):
         return False
     return bool(re.search(
-        r"^\s*пример(?:\s+для|\s+сайта|\s+работ|\s*[.!?]*$)|\b(?:портфолио|кейсы|примеры|референсы|namuna\w*|ko.rsat\w*|portfolio|show me|examples?)\b"
-        r"|\b(?:покаж\w*|скинь\w*|пришл\w*|отправьте|можно|есть|хочу|дайте|увидеть|посмотреть)\b"
-        r".{0,45}\b(?:пример|работ\w*|кейс|референс|сайт\w*|демо|вариант\w*)\b"
+        r"^\s*пример(?:\s+для|\s+сайта|\s+работ|\s*[.!?]*$)|\b(?:портфолио|кейсы|примеры|видеообзор\w*|хочу пример|референсы|namuna\w*|ko.rsat\w*|portfolio|show me|examples?)\b"
+        r"|\b(?:покаж\w*|скинь\w*|пришл\w*|отправьте|дайте|увидеть|посмотреть)\b"
+        r".{0,45}\b(?:пример|работ\w*|кейс|референс|сайт\w*|демо|вариант\w*|видео|ролик\w*)\b"
+        r"|\b(?:можно|есть|хочу)\s+(?:у вас )?(?:посмотреть )?(?:пример|демо|портфолио|видео)\b"
         r"|^\s*(?:да[ ,]+)?(?:покажите|покажи|скиньте|пришлите|высылайте|отправьте)[.! ]*$", text, re.I))
 
 
@@ -148,16 +138,17 @@ def instructions(action, niche, product, item, previous):
     if action == "clarify":
         return note + ("Уточни, нужен пример бота или сайта?" if product=="both" else
                        "Если сфера неясна, задай один вопрос о ней. Если сфера уже известна, а в подборке нет подходящего примера, предложи адаптировать функции сайта конкурента или свой дизайн с нуля, спроси, какой подход им ближе, добавь [NO_MATCH]. Без ссылок.")
+    if item and not item.own:
+        return note + ("Отправляются три видеообзора чужих сайтов по сфере клиента. "
+                       "Подпись о том, что это сторонние примеры, система добавит сама. "
+                       "Не выдумывай содержание видео. Коротко предложи сделать дизайн с нуля "
+                       "или адаптировать идею под бизнес клиента, в том числе с сайта конкурента. "
+                       "Закончи одним вопросом о выборе направления. Не упоминай стоимость. [DETAIL]")
     if item:
-        origin = "работа Avenue Digital" if item.own else "сторонний сайт, который мы не разрабатывали"
+        origin = "работа Avenue Digital"
         note += (f"Пример согласован. Система САМА поставит перед ответом название и ссылку ({origin}, {item.name}). "
                  f"Проверенная деталь — {item.cue}. Не пиши ссылку или название повторно. "
                  "Свяжи один приём на примере с задачей человека, своими словами. ")
-        if not item.own:
-            note += ("Предложи адаптировать понравившуюся механику зарубежного сайта или конкурента "
-                     "под их бренд либо создать свой дизайн. Не заявляй об авторстве, спросе и продажах. ")
-        if niche == "hookah" and not item.own:
-            note += "Второй ориентир — Syon Lounge с меню и афишей. Дай короткий выбор между двумя идеями. "
         note += "В конце один конкретный вопрос о предпочтении клиента. Без [OFFER]."
     return note
 
