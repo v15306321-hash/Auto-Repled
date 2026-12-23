@@ -151,3 +151,72 @@ def fallback(lang, action, niche, has_bot):
         "en":"I’m Vlad. I build websites and Telegram bots. How do your customers currently find out what you offer and get in touch?",
         "uz":"Men Vladman, bizneslar uchun sayt va Telegram botlar yarataman. Hozir mijozlaringiz qanday murojaat qilishadi?",
     }[lang]
+
+
+# The initial greeting may have been sent hours before a deployment. Never infer
+# a project request just because Telegram didn't replay the outbound message.
+_GREETINGS = {
+    "ru": r"здравствуй(?:те)?|здравствуйт|здра(?:вств)?сте|здраст[еьи]|здрасьте|привет(?:ствую(?: вас)?|ик)?|добрый (?:день|вечер)|доброго (?:дня|вечера)|доброе утро|доброй ночи|день добрый|вечер добрый|доброго времени суток|добрый|здравствуйте влад|добрый день влад|дд|здрасти",
+    "en": r"hello(?: there)?|hi(?: there)?|hey|good (?:morning|afternoon|evening)",
+    "uz": r"sal[oа]m(?: al[ea]ykum)?|ass?al[oа]m[uo]? al[ea][iy]kum|[vw]a ?al[ea][iy]kum (?:as)?salom|сал[оа]м|асс?ал[оа]м[уо]? ал[ае]йкум|ва ?ал[ае]йкум (?:ас)?салом|яхши кун|xayrli (?:kun|tong|kech)",
+}
+_PURPOSE = {
+    "ru": r"(?:а )?(?:вы кто|кто вы|кто это|кто пишет|с кем (?:я )?(?:говорю|общаюсь)|по какому (?:вопросу|поводу)|что (?:вы )?хотели|что хотели узнать|зачем (?:вы )?(?:пишете|написали)|слушаю(?: вас)?|я вас слушаю|что у вас)",
+    "en": r"who (?:are you|is this)|what is this about|why are you messaging me",
+    "uz": r"(?:siz )?kimsiz|kim bu|nima masalada|кимсиз|ким бу|нима масалада",
+}
+
+
+def opening(text):
+    """Match the whole batch. A greeting followed by a real question goes through normal routing."""
+    plain = " ".join(re.findall(r"[^\W_]+", text.casefold()))
+    if not plain or len(plain) > 110:
+        return None
+    for lang, pattern in _GREETINGS.items():
+        greet = rf"(?:{pattern})"
+        if re.fullmatch(rf"{greet}(?: {greet})?",plain):
+            return lang, "hello"
+        if re.fullmatch(rf"(?:{greet} )?(?:{_PURPOSE[lang]})",plain):
+            return lang, "purpose"
+    return None
+
+
+def introduction(lang, purpose=False):
+    if purpose:
+        return {
+            "ru":"Я Влад из студии Avenue Digital. Мы делаем сайты и Telegram-ботов для бизнеса. Пишу познакомиться и узнать, как вы работаете с клиентами. Удобно немного пообщаться?",
+            "uz":"Men Avenue Digital studiyasidan Vladman. Biz bizneslar uchun sayt va Telegram botlar yaratamiz. Tanishish uchun yozdim. Hozir gaplashish qulaymi?",
+            "en":"I’m Vlad from Avenue Digital. We build websites and Telegram bots for businesses. I wanted to introduce myself. Is this a good time for a quick chat?",
+        }[lang]
+    return {
+        "ru":"Меня зовут Влад, я из студии Avenue Digital. Мы помогаем бизнесу принимать заявки через сайты и Telegram-ботов. Хотел с вами познакомиться. Как к вам обращаться?",
+        "uz":"Men Avenue Digital studiyasidan Vladman. Biz sayt va Telegram botlar orqali bizneslarga buyurtma qabul qilishda yordam beramiz. Tanishmoqchi edim. Sizga qanday murojaat qilay?",
+        "en":"I’m Vlad from Avenue Digital. We build websites and Telegram bots that help businesses take enquiries and orders. I wanted to introduce myself. What should I call you?",
+    }[lang]
+
+
+def premature_pitch(answer):
+    """Guard normal model responses as well as variations outside opening()."""
+    return bool(re.search(
+        r"как(?:ая|ую|ие|ой) (?:у вас )?(?:задач|проект|услуг)|что (?:вам )?нужно|"
+        r"(?:нуж(?:ен|ны|на|но)|интересу(?:ет|ют)|хотите(?! (?:увидеть|посмотреть|взглянуть|сравнить|чтобы))|планируете|рассматриваете|насч[её]т)"
+        r"[^.?!]{0,36}\b(?:сайт|лендинг|(?:telegram[ -]?)?бот|проект|разработк|мини[ -]?апп)\w*|"
+        r"\b(?:сайт|бот|проект)\b[^.?!]{0,18}(?:нужен|интересует)|"
+        r"what (?:do you need|project|task)|(?:do|would) you (?:need|want|like) (?:a |an )?(?:website|site|bot)|"
+        r"(?:sayt|bot|сайт|бот)\b.{0,22}(?:kerakmi|керакми)",answer,re.I))
+
+
+def identify(answer, lang):
+    """Keep the studio name in the first answer even if the model skipped it."""
+    if "avenue digital" in answer.casefold():
+        return answer
+    if lang == "ru" and re.search(r"\bВлад\b", answer):
+        return re.sub(r"\bВлад\b", "Влад из Avenue Digital", answer, count=1)
+    if lang == "en" and re.search(r"\bVlad\b", answer):
+        return re.sub(r"\bVlad\b", "Vlad from Avenue Digital", answer, count=1)
+    if lang == "uz" and "Vladman" in answer:
+        return answer.replace("Vladman","Avenue Digital studiyasidan Vladman",1)
+    start = {"ru":"Я Влад из студии Avenue Digital.", "en":"I’m Vlad from Avenue Digital.",
+             "uz":"Men Avenue Digital studiyasidan Vladman."}[lang]
+    rest = re.sub(r"^(?:добрый день|здравствуйте|привет|hello|hi|salom|assalomu alaykum)[.! ,]+\s*", "", answer,flags=re.I)
+    return f"{start} {rest}"

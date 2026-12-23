@@ -173,9 +173,11 @@ Telegram-боты:
 Как вести беседу:
 - Прочитай последние сообщения вместе. Говори на языке клиента. Используй одну конкретную
   деталь, которую он действительно сообщил. Не переноси факты из других диалогов.
-- Если клиент сам обратился, сразу отвечай по сути. При простом приветствии уточни, что ему нужно.
-- Если первым написал Влад, на голое приветствие можно спросить имя. Если уже представились,
-  не переспрашивай. Коротко представь Влада и объясни повод обращения. Если приняли за покупателя,
+- При знакомстве сначала представь Влада и студию Avenue Digital, объясни, чем мы занимаемся
+  и почему написали. Если уже представились, не повторяйся. При простом приветствии или имени
+  не предполагай, что клиент ищет подрядчика. Не начинай с вопроса про задачу, выбор сайта
+  или бота, бюджет или сроки. После имени спроси о бизнесе, если он ещё не известен.
+- Если клиент сам задал конкретный вопрос, ответь по сути. Если приняли за покупателя,
   проясни это. Не проси передать предложение руководству по умолчанию.
 - Не привязывайся к городу. Никогда не называй все компании заведениями. Не выдумывай нишу,
   клиента, его проблемы и результаты. Имя профиля — подсказка, а не доказательство.
@@ -413,8 +415,11 @@ async def on_message(message: Message):
             logging.info("Чат %s (%s): ушло напоминание, продолжаю отвечать", chat_id, label(chat_id))
             return
         client_already_wrote = any(m["role"] == "user" for m in history[chat_id])
-        if text and not history[chat_id] and text.strip().lower().rstrip(".!") in GREETINGS:
+        first_greeting = (text and not history[chat_id] and text.strip().lower().rstrip(".!") in GREETINGS
+                          and str(chat_id) not in memory["sales_state"] and chat_id not in handed_off)
+        if first_greeting:
             client_chats.add(chat_id)
+            remember_sales(chat_id, {"cold": True, "stage": "greeted"})
         if text:
             history[chat_id].append({"role": "assistant", "content": text})
         if client_already_wrote:
@@ -424,7 +429,9 @@ async def on_message(message: Message):
             logging.info("Чат %s: вы написали первым (холодный контакт)", chat_id)
         cancel_pending(chat_id)
         # учимся после паузы: это долго, и бот не должен успеть ответить поверх вас
-        if text and client_already_wrote:
+        if first_greeting:
+            await save_memory()
+        elif text and client_already_wrote:
             await learn_from_owner(chat_id, text)
         return
 
@@ -723,8 +730,17 @@ async def reply_later(chat_id: int, conn_id: str):
             pending.pop(chat_id, None)
 
 
-async def design_reply(chat_id, conn_id, raw, previous, choice, kind, lang, niche, product, latest, cold):
-    answer = quote.message(choice, kind, lang, user_lang(chat_id), latest)
+def remember_sales(chat_id, state):
+    states = memory["sales_state"]
+    states.pop(str(chat_id), None)
+    states[str(chat_id)] = state
+    while len(states) > 500:
+        states.pop(next(iter(states)))
+    mark_dirty()
+
+
+async def direct_reply(chat_id, conn_id, raw, answer, state, *, estimate=False):
+    """Same pause, duplicate and owner-intervention checks for introductions and quotes."""
     if memory["paused"] or chat_id in handed_off or time.time() < paused_until.get(chat_id,0):
         return
     await mark_read(conn_id, chat_id)
@@ -737,21 +753,27 @@ async def design_reply(chat_id, conn_id, raw, previous, choice, kind, lang, nich
         if bot_paused_error(exc):
             paused_until[chat_id] = time.time() + PAUSE_MINUTES * 60
             return
-        if choice == "custom":
+        if estimate:
             await hand_off(conn_id, chat_id, "review")
         return
     history[chat_id].append({"role":"assistant", "content":answer})
     bump("replies",chat_id)
-    if choice == "custom":
+    if estimate:
         await hand_off(conn_id,chat_id,"estimate")
         return
-    stage = "design" if choice == "choose" else "scope" if kind else "format"
-    memory["sales_state"][str(chat_id)] = dict(previous, stage=stage, lang=lang, cold=cold,
-        design=choice if stage != "scope" else "", niche=niche, product=product, service=kind)
-    while len(memory["sales_state"]) > 500:
-        memory["sales_state"].pop(next(iter(memory["sales_state"])))
-    mark_dirty()
+    remember_sales(chat_id, state)
     await save_memory()
+
+
+async def design_reply(chat_id, conn_id, raw, previous, choice, kind, lang, niche, product, latest, cold):
+    answer = quote.message(choice, kind, lang, user_lang(chat_id), latest)
+    if cold and previous.get("stage") in (None, "greeted") and not previous.get("introduced"):
+        answer = intent.identify(answer, lang)
+    stage = "design" if choice == "choose" else "scope" if kind else "format"
+    state = dict(previous, stage=stage, lang=lang, cold=cold, design=choice if stage != "scope" else "",
+                 niche=niche, product=product, service=kind, last_question=answer,
+                 introduced=previous.get("introduced",False) or "avenue digital" in answer.lower())
+    await direct_reply(chat_id, conn_id, raw, answer, state, estimate=choice=="custom")
 
 
 async def reply(chat_id: int, conn_id: str):
@@ -763,13 +785,17 @@ async def reply(chat_id: int, conn_id: str):
     previous = memory["sales_state"].get(str(chat_id), {})
     cold = bool(previous.get("cold") or chat_id in client_chats or raw and raw[0]["role"] == "assistant")
     system_prompt = customer_prompt(user_lang(chat_id)) + extra_prompt()
-    if raw and raw[0]["role"] == "assistant":
+    if raw and raw[0]["role"] == "assistant" and not previous.get("introduced"):
         system_prompt += (
             "\n\nПодсказка к этому диалогу: первым написали именно вы, вот ваше сообщение "
             f"клиенту: «{raw[0]['content']}». Значит, клиент сейчас отвечает на ваш контакт, "
             "а не обращается к вам сам."
         )
 
+    elif cold:
+        system_prompt += "\nПервым написали мы. Собеседник отвечает нам, он не заявлял о намерении заказать проект."
+    if previous.get("introduced"):
+        system_prompt += "\nВлад и Avenue Digital уже представились. Не повторяй представление или приветствие."
     if client_names.get(chat_id):
         system_prompt += (
             f"\n\nКлиент подписан в Telegram как «{one_line(client_names[chat_id], 60)}». Это может быть "
@@ -784,13 +810,32 @@ async def reply(chat_id: int, conn_id: str):
         logging.info("Чат %s: последней репликой не клиент — отвечать не нужно", chat_id)
         return
 
-    key = str(chat_id)
     action, niche, product, latest = sales.turn(msgs, previous, client_names.get(chat_id))
     lang = intent.language(latest, quote.language(latest, previous.get("lang") or user_lang(chat_id)))
     if action == "stop":
         await hand_off(conn_id,chat_id,"stop")
         return
     if action == "quiet":
+        return
+    opening = intent.opening(latest)
+    if opening:
+        lang, occasion = opening
+        if previous.get("introduced") and occasion == "hello":
+            return
+        if occasion == "hello" and previous.get("stage") not in (None, "greeted"):
+            return
+        if previous.get("introduced"):
+            answer = {
+                "ru":"Хотел познакомиться и понять, чем мы можем быть вам полезны. Удобно сейчас немного пообщаться?",
+                "uz":"Tanishib, qanday yordam bera olishimizni bilmoqchi edim. Hozir gaplashish qulaymi?",
+                "en":"I wanted to get to know your business and see how we might help. Is this a good time to chat?",
+            }[lang]
+        else:
+            answer = intent.introduction(lang, purpose=occasion=="purpose")
+        state = dict(previous, cold=cold, introduced=True, lang=lang,
+                     stage="name" if occasion=="hello" else "permission",
+                     last_question=answer, niche=niche, product=product)
+        await direct_reply(chat_id,conn_id,raw,answer,state)
         return
     merchant = action == "merchant"
     qualified = intent.specific(latest, previous)
@@ -801,6 +846,13 @@ async def reply(chat_id: int, conn_id: str):
         system_prompt += "\nAnswer in English."
     if lang == "uz":
         system_prompt += "\nОтветь на узбекском языке в алфавите клиента."
+    getting_acquainted = (not qualified and action in ("reply","merchant") and not previous.get("shown")
+                          and not previous.get("design") and previous.get("stage") != "scope")
+    first_contact = getting_acquainted and previous.get("stage") in (None, "greeted") and not previous.get("introduced")
+    if first_contact:
+        system_prompt += "\nПрограмме доступна подпись Влада и студии. Сразу объясни, чем занимается студия, и обозначь цель знакомства."
+    if getting_acquainted:
+        system_prompt += "\nЗнакомство. Не спрашивай о необходимости сайта или бота или о задаче проекта."
     if not qualified:
         system_prompt += "\nСогласованной задачи пока нет. Не вызывай владельца. Не используй [READY], [EXAMPLE] или [OWNER]."
     else:
@@ -867,6 +919,7 @@ async def reply(chat_id: int, conn_id: str):
         return
 
     rescued = False
+    rejected_pitch = False
     for revision in range(2):
         if (memory["paused"] or chat_id in handed_off or list(history[chat_id]) != raw
                 or time.time() < paused_until.get(chat_id,0)):
@@ -909,19 +962,30 @@ async def reply(chat_id: int, conn_id: str):
         premature = not qualified and not item and re.search(
             r"уточн(?:ю|им) у|передам (?:вас|влад|ваш)|верн[её]мся с расч|свяжется с вами|"
             r"нужен ваш ответ|i.ll get back to you|our manager will", answer,re.I)
+        if getting_acquainted and intent.premature_pitch(answer):
+            premature = True
+            rejected_pitch = True
         if not premature and (not hold_prices or not quote.AMOUNT.search(answer)) and sales.valid(answer, item, niche) and ((final and not questions) or
                 (not final and questions == 1 and answer.endswith(("?", "？")))):
             break
         if revision == 0:
             answer = await ask_model(msgs, system_prompt + (
                 "\nПереформулируй без ссылок, городов, шаблонов и заявлений о продажах. "
+                + ("Спроси только о сфере бизнеса, если она неизвестна. Не спрашивай про заказ. " if getting_acquainted else "")
                 + ("Только ответ без вопросов и [READY]." if final else
                    "Закончи одним вопросом и затем служебной пометкой по инструкции.")))
     else:
         if qualified:
             await hand_off(conn_id, chat_id, "review")
+        elif rejected_pitch and previous.get("stage") == "name" and not niche and not merchant:
+            answer = {"ru":"Приятно познакомиться! Расскажите, чем вы занимаетесь?",
+                      "en":"Nice to meet you! What do you do?",
+                      "uz":"Tanishganimdan xursandman! Nima bilan shug‘ullanasiz?"}[lang]
+            await direct_reply(chat_id,conn_id,raw,answer,dict(previous,stage="discovery",last_question=answer))
         return
 
+    if first_contact and "avenue digital" not in answer.lower():
+        answer = intent.identify(answer, "uz" if uz else "en" if en else lang)
     album = bool(item and not item.own)
     if item:
         language = "uz" if uz else "en" if en else lang
@@ -983,14 +1047,10 @@ async def reply(chat_id: int, conn_id: str):
             stage = "name"
         elif discovery or re.search(r"чем (?:вы )?занима|сфер[aаыеу]|what do you (?:do|sell)|what.*business|shug.ullan", answer, re.I):
             stage = "discovery"
-    memory["sales_state"].pop(key, None)
-    memory["sales_state"][key] = dict(stage="design" if album_quote else stage, design="choose" if album_quote else "", niche=niche, product=product, lang=lang, cold=cold, service=kind,
+    remember_sales(chat_id, dict(stage="design" if album_quote else stage, design="choose" if album_quote else "", niche=niche, product=product, lang=lang, cold=cold, service=kind,
         shown=bool(item or previous.get("shown")), awaiting=chat_id in awaiting_example,
         last_question=one_line(strip_private(answer),240), merchant=merchant or previous.get("merchant",False),
-        rescued=rescued)
-    while len(memory["sales_state"]) > 500:
-        memory["sales_state"].pop(next(iter(memory["sales_state"])))
-    mark_dirty()
+        rescued=rescued, introduced=previous.get("introduced",False) or "avenue digital" in answer.lower()))
     await save_memory()
 
 

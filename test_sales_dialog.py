@@ -25,7 +25,7 @@ class Dialogue(unittest.IsolatedAsyncioTestCase):
                         owner_id=AsyncMock(return_value=123), ask_model=AsyncMock(),
                         mark_read=AsyncMock(), save_memory=AsyncMock(), handed_off=set(),
                         awaiting_example=set(), notified_leads=set(), paused_until={}, leads={},
-                        waiting_owner={}, client_names={}, client_labels={}, PORTFOLIO={})
+                        waiting_owner={}, client_chats=set(), pending={}, client_names={}, client_labels={}, PORTFOLIO={})
         for k,v in fixtures.items():
             p = patch.object(bot,k,v)
             p.start()
@@ -116,7 +116,8 @@ class Dialogue(unittest.IsolatedAsyncioTestCase):
             self.b.memory["paused"] = True
             return "Какой сайт нужен?"
         self.b.ask_model=interrupt
-        self.h.append(dict(role="user",content="Добрый вечер"))
+        # Use a business detail so the model callback can simulate an owner intervention.
+        self.h.append(dict(role="user",content="Делаем мебель на заказ"))
         await self.b.reply(self.cid,"biz")
         self.api.send_message.assert_not_awaited()
 
@@ -337,4 +338,93 @@ class Dialogue(unittest.IsolatedAsyncioTestCase):
         await self.say("Сколько стоит лендинг?")
         msg, = await self.say("Мне не нужен авторский дизайн")
         self.assertIn(self.b.pricing.service("landing","ru")["once"],msg)
+        self.assert_open()
+
+    async def test_delayed_greeting_after_restart(self):
+        import json
+        incoming = NS(sender_business_bot=None,chat=NS(id=self.cid),text="Приветствую",caption=None,
+                      from_user=NS(id=123),business_connection_id="biz")
+        await self.b.on_message(incoming)
+        self.assertTrue(self.b.memory["sales_state"][str(self.cid)]["cold"])
+        self.b.save_memory.assert_awaited_once()
+        self.b.memory=json.loads(json.dumps(self.b.memory))
+        self.b.client_chats.clear()
+        self.h.clear()
+        msg, = await self.say("Добрый день")
+        self.b.ask_model.assert_not_awaited()
+        self.assertIn("Влад",msg)
+        self.assertIn("Avenue Digital",msg)
+        self.assertIn("Как к вам обращаться?",msg)
+        self.assertNotRegex(msg,r"задач|нужен|планируете")
+        self.assertEqual(msg.count("?"),1)
+        self.assert_open()
+        self.h.clear()
+        self.assertEqual(await self.say("Здравствуйте!"),[])
+        self.b.ask_model.assert_not_awaited()
+
+    async def test_unknown_initiator(self):
+        msg, = await self.say("Добрый день! 👋","Нужен сайт или бот?")
+        self.assertIn("Avenue Digital",msg)
+        self.assertNotIn("нужен",msg.lower())
+        self.b.ask_model.assert_not_awaited()
+
+    async def test_greeting_and_question(self):
+        self.h.extend([dict(role="assistant",content="Приветствую"),dict(role="user",content="Добрый день")])
+        msg, = await self.say("Сколько стоит лендинг?")
+        self.assertIn("дизайн",msg)
+        self.assertIn("Avenue Digital",msg)
+        self.assertNotIn("обращаться",msg)
+
+    async def test_english_intro(self):
+        msg, = await self.say("Hello 👋")
+        self.assertIn("Vlad from Avenue Digital",msg)
+        self.assertEqual(msg.count("?"),1)
+        self.b.ask_model.assert_not_awaited()
+
+    async def test_intro_who(self):
+        msg, = await self.say("Здравствуйте! Вы кто?")
+        self.assertIn("Влад",msg)
+        self.assertIn("Avenue Digital",msg)
+        self.assertNotIn("нужен",msg)
+        self.b.ask_model.assert_not_awaited()
+
+    async def test_greeting_owner_intervenes(self):
+        async def pause(*args):
+            self.b.memory["paused"]=True
+        self.b.mark_read.side_effect=pause
+        self.assertEqual(await self.say("Добрый день"),[])
+        self.api.send_message.assert_not_awaited()
+
+    async def test_no_project_quiz_after_name(self):
+        await self.say("Добрый день")
+        msg, = await self.say("Сергей", "Какая задача перед вами стоит — нужен сайт, Telegram-бот или планируете другой проект?",
+                              "Сергей, приятно познакомиться. Чем вы занимаетесь? [DISCOVERY]")
+        self.assertIn("занимаетесь",msg)
+        self.assertNotIn("сайт",msg)
+        self.assert_open()
+
+    def test_multilingual_opening(self):
+        from sales_intent import opening
+        for value in ("Salom","Assalomu alaykum","Va alaykum assalom","Ассалому алайкум"):
+            self.assertEqual(opening(value),("uz","hello"))
+        for value in ("Здравствуйте, хочу заказать сайт","Добрый день, не надо","Hi, I sell phones"):
+            self.assertIsNone(opening(value))
+
+    async def test_owner_reply_cancels_greeting(self):
+        async def owner_typed(*args):
+            self.h.append(dict(role="assistant",content="Я уже сам ответил"))
+        self.b.mark_read.side_effect=owner_typed
+        self.assertEqual(await self.say("Добрый вечер"),[])
+        self.api.send_message.assert_not_awaited()
+
+    async def test_decline_with_greeting(self):
+        self.assertEqual(await self.say("Добрый день, не нужно, спасибо"),[])
+        self.api.send_message.assert_not_awaited()
+        self.b.ask_model.assert_not_awaited()
+
+    async def test_name_followed_by_two_bad_suggestions(self):
+        await self.say("Здравствуйте")
+        msg, = await self.say("Иван","Вам нужен сайт?", "Что вам нужно, бот или сайт?")
+        self.assertNotIn("сайт",msg)
+        self.assertEqual(msg.count("?"),1)
         self.assert_open()
