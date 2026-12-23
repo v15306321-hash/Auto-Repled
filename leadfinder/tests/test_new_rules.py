@@ -18,7 +18,15 @@ class RussianOnlyTests(unittest.TestCase):
         ru = "Свежая выпечка каждый день, доставка по городу"
         self.assertFalse(rules.writes_russian(["Kafe Uz", "", uz, uz]))
         self.assertTrue(rules.writes_russian(["Kafe Uz", "", uz, uz, ru]))
-        self.assertTrue(rules.writes_russian([uz + " / Доставка"]))
+        self.assertFalse(rules.writes_russian([uz + " / Доставка"]))
+        self.assertTrue(rules.writes_russian([uz + " / Доставка по городу"]))
+        for noise in ("admin", "Админ", "Админ Ташкент", "Админ доставка", "Кафе Ромашка",
+                      "Заказ", "Админ @rus доставка", "Нархи арзон админ", "Тезкор етказиб бериш",
+                      "#доставка #заказ", "Доставка доставка", "Тошкент шахар буйлаб админ"):
+            self.assertFalse(rules.writes_russian([uz, noise]), noise)
+        self.assertFalse(rules.writes_russian(["Доставка","Заказ"]))
+        for fragment in ("Заказы принимаем", "Доставка сегодня", "Пишите нам", "Ждём вас", "Скидки на одежду"):
+            self.assertTrue(rules.writes_russian([uz + " " + fragment]), fragment)
         self.assertTrue(rules.writes_russian(["Кафе Ромашка", "", ru, ru, uz]))
 
     def test_shop_word_allowed_only_for_shops(self):

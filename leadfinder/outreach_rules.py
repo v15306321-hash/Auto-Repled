@@ -157,19 +157,50 @@ _RU_HINT = re.compile(
     r"пожалуйста|приходите|русский|по-русски|русском|поддержка|распродажа|цены)\b", re.I)
 
 
+# Old binary hints were produced by a much looser rule. Only trust current
+# evidence for a clipped post or OCR result whose text is unavailable.
+RU_EVIDENCE_VERSION = 2
+_RU_CONTEXT = re.compile(
+    r"^(?:для|вас|вам|у|нас|нам|на|по|от|в|и|до|без|с|все|наш[иае]?|город[уеа]?|дому|"
+    r"каждый|день|дня|меню|бронь|столов|столика|мест[ао]?|обед|прайс|блюда|сайт|"
+    r"нов[ыоае]\w*|свеж\w*|часов|время|есть|да|можно|купить|продаж[аи]|ремонт|"
+    r"гаранти[яией]+|замена|масла|запчасти|двигателя|товар\w*|услуг\w*|одежд\w*|"
+    r"красоты|номер\w*|телефон\w*|квартир\w*|обучение|курс[ыа]?|язык\w*|"
+    r"прода[её]м|любим\w*|врач\w*|клиент\w*|друзья|подарок|срок\w*|предложени\w*|"
+    r"говорим|общаемся|отвечаем|рады|видеть|всем|добрый|вечер|подробности|личку)$")
+_RU_FORM = re.compile(r"[а-яё]{3,}(?:ого|его|ыми|ими|иях|цию|аем|ите|йте|ется|ются|ать|ить|ская|ский|ые|ая|ую|ость|ения)$")
+_RU_IGNORE = {"админ", "администратор", "контакт", "контакты", "тел", "телеграм",
+              "ташкент", "узбекистан", "алматы", "самарканд", "кафе", "ресторан", "канал"}
+
+
 def writes_russian(texts: list[str]) -> bool:
-    """Достаточно одного русского фрагмента независимо от доли других языков."""
+    """Require a Russian phrase, even in otherwise mixed-language posts."""
     for text in texts:
-        clean = re.sub(r"https?://\S+|@\w+", " ", text or "")
-        if _RU_HINT.search(clean):
-            return True
-        for part in re.split(r"[\n|/;!?•]+", clean.lower()):
-            if _KZ_KG.search(part) or _UZ_CYR.search(part):
-                continue
-            words = re.findall(r"[а-яё]+", part)
-            if len(words) >= 2 and not set(words) & _UZ_CYR_WORDS:
-                if post_language(" ".join(words)) == "ru":
+        clean = re.sub(r"(?:https?://|www\.|t\.me/)\S+|[@#]\w+", " ", (text or "").lower())
+        # Never assemble evidence from separate titles, tags or unrelated posts.
+        for line in re.split(r"[\n|/;!?•]+|[a-zўқғҳәңөұүһі]+", clean):
+            words = re.findall(r"[а-яё]+", line)
+            anchor = context = False
+            seen = set()
+            for w in words:
+                if w in _UZ_CYR_WORDS:
+                    anchor = context = False
+                    seen.clear()
+                    continue
+                if w in _RU_IGNORE or w in seen:
+                    continue
+                seen.add(w)
+                hint = bool(_RU_HINT.fullmatch(w))
+                form = bool(_RU_FORM.fullmatch(w))
+                known = bool(_RU_CONTEXT.fullmatch(w))
+                if (anchor and (hint or form or known)) or (context and (hint or form)):
                     return True
+                anchor |= hint or form
+                context |= known
+            if re.search(r"\b(?:бронь стол(?:ов|ика)|меню дня|добрый (?:день|вечер)|замена масла|"
+                         r"ремонт (?:двигателя|телефонов)|в наличии|говорим по.русски|для заказа|"
+                         r"каждый день|рады видеть|у нас есть|добро пожаловать)\b", line):
+                return True
     return False
 
 

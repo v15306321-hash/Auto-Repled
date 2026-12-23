@@ -1,5 +1,6 @@
 """Conversation decisions for Telegram Business. Only curated links leave the server."""
 import re
+import sales_intent as intent
 from dataclasses import dataclass
 
 # Specific niches, not the broader search categories. A lounge can also be a bakery.
@@ -9,7 +10,7 @@ PATTERNS = {
     "coffee": r"кофейн\w*|coffee\s*shop|qahvaxona\w*",
     "restaurant": r"ресторан\w*|кафе|restaurant|restoran\w*|kafe",
     "clothes": r"одежд\w*|стритвир\w*|streetwear|clothing|kiyim\w*",
-    "phones": r"(?:магазин\w*|прода[её]\w*|продаж\w*|торгу\w*)\s+(?:б/у\s+)?(?:телефон\w*|смартфон\w*|айфон\w*|iphone\w*)|telefon\s+do.kon\w*",
+    "phones": r"(?:магазин\w*|прода[еёю]\w*|продаж\w*|торгу\w*)\s+(?:б/у\s+)?(?:телефон\w*|смартфон\w*|айфон\w*|iphone\w*)|telefon\s+do.kon\w*|(?:sell(?:ing)?|sales? of|we sell)\s+(?:(?:new|used|mobile|cell|smart|refurbished)\s+)*(?:phones?|smartphones?|iphones?)|(?:phone|mobile) (?:shop|store)|telefon\w* sot\w*|телефон\w* сот\w*",
     "realty": r"недвижимост\w*|риелтор\w*|риэлтор\w*|real\s+estate|ko.chmas\s+mulk",
     "dental": r"стоматолог\w*|зубн\w+\s+клиник\w*|dentist\w*|dental|stomatolog\w*",
     "clinic": r"клиник\w*|медцентр\w*|медицинск\w+\s+центр\w*|clinic|klinika\w*",
@@ -87,7 +88,7 @@ def wants_demo(text):
 
 
 def refusal(text):
-    return bool(re.search(r"\b(?:не\s+(?:интерес\w*|надо|нужно|пишите|беспокойте|актуально|присылайте|отправляйте)|неинтересно|отказываюсь|нет[ ,]+спасибо|kerak emas|yozmang|not interested|stop messaging)\b",text,re.I))
+    return intent.decline(text)
 
 
 def turn(msgs, previous, name):
@@ -105,19 +106,27 @@ def turn(msgs, previous, name):
     bot = re.search(r"\b(?:бот[ауыое]?|mini\s*app|мини[\s-]?апп\w*|bot\w*)\b", text, re.I)
     web = re.search(r"\b(?:сайт\w*|лендинг\w*|веб\w*|sayt\w*|website)\b",text,re.I)
     product = "both" if bot and web else "bot" if bot else "site" if web else previous.get("product","site")
+    if intent.existing_bot(text) and not re.search(r"доработ|улучшить бот|переделать бот|upgrade",text,re.I):
+        product = "site"
     stage = previous.get("stage")
     agree = re.match(r"^\s*(да\b|конечно|пожалуйста|интересно|давайте|хочу|высылайте|ок\b|хорошо|ha\b|mayli|yes\b)",text,re.I)
     demo = wants_demo(text) or (stage == "offer" and bool(agree)) or (stage == "niche" and bool(niche))
     already = previous.get("shown")
-    if refusal(text) or (stage in ("offer","detail","niche") and re.fullmatch(r"\s*(нет|no|yo.q)[.! ]*",text,re.I)):
+    if refusal(text):
         action = "stop"
+    elif intent.seller(text) and not intent.purchase(text) and not wants_demo(text):
+        action = "quiet" if previous.get("merchant") else "merchant"
+    elif intent.overview(text) and not wants_demo(text):
+        action = "reply"
     elif stage == "niche" and not niche and not request(text):
         action = "alternative"
     elif demo and already:
-        action = "handoff"
+        action = "reply"
     elif demo:
         action = "show" if niche and niche!="unclear" and product!="both" else "clarify"
-    elif stage in ("detail","niche") and not request(text):
+    elif re.fullmatch(r"\s*(?:спасибо|понял[а]?|ок|ясно|понятно|thanks?|ok(?:ay)?|rahmat|raxmat|рахмат|👍)[.! ]*",text,re.I):
+        action = "quiet"
+    elif intent.specific(text, previous) and not request(text):
         action = "handoff"
     else:
         action = "reply"
@@ -128,8 +137,11 @@ def instructions(action, niche, product, item, previous):
     note = f"\nКонтекст программы. Код сферы {niche or 'не определена'}. "
     if previous.get("shown"):
         note += "Пример уже отправляли. Не предлагай ещё один. "
-    if action == "reply" and previous.get("stage") == "detail":
-        note += "Уточнение уже было. Ответь на прямые вопросы кратко и закончи [READY], без нового вопроса. "
+    if action == "merchant":
+        note += ("Вас приняли за покупателя. Тактично поясни, что пишешь по поводу разработки сайта. "
+                 "Ничего не покупай. Предложи конкретную пользу для их бизнеса и задай один вопрос. ")
+    if previous.get("last_question"):
+        note += f"Последний вопрос студии до ответа клиента — {previous['last_question']}. Не повторяй его. "
     if action == "alternative":
         return note + ("Проверенного примера под запрос нет. Не давай ссылок и не предлагай показ. "
                        "Скажи, что нет подходящего проекта для показа. Предложи адаптировать под них "

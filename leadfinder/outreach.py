@@ -230,8 +230,10 @@ def build_plan(candidates: dict, niches: list[str], cities: list[str] | None, to
     # Сначала кандидаты текущего поиска, затем ранее найденные без предыдущего контакта.
     today = now.astimezone(rules.TASHKENT).date().isoformat()
     def language(c, texts):
-        return (bool(c.get("avatar_ru")) or rules.writes_russian(texts)
-                or any(m.get("ru") and not m.get("fwd") for m in c.get("msgs") or []))
+        return (rules.writes_russian(texts)
+                or (c.get("avatar_ru_version") == rules.RU_EVIDENCE_VERSION and c.get("avatar_ru"))
+                or any(m.get("ru_version") == rules.RU_EVIDENCE_VERSION and m.get("ru")
+                       and not m.get("fwd") for m in c.get("msgs") or []))
     seen_phones: set[str] = {d for d in seen if d.startswith("+") or d.startswith("tel:")}
     seen_phones |= {d[4:] for d in seen if d.startswith("tel:")}
     items: list[dict] = []

@@ -156,6 +156,23 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(self.stats["no_contact"], 1)         # канал без контакта
         self.assertNotIn("site_admin", self.by_id)            # у заведения есть сайт
 
+    def test_ignore_legacy_flags(self):
+        from copy import deepcopy
+        c = deepcopy(CANDIDATES["c2"])
+        c["avatar_ru"] = True
+        for post in c["msgs"]:
+            post.update(ru=True)
+        def plan():
+            return outreach.build_plan({"c2":c}, ["food"], ["tashkent"], 100, datetime.now(TZ))[0]
+        self.assertFalse(plan())
+        c["avatar_ru_version"] = rules.RU_EVIDENCE_VERSION
+        self.assertEqual(plan()[0]["id"],"uz_admin")
+        c["avatar_ru"] = False
+        c["msgs"][0]["ru_version"] = rules.RU_EVIDENCE_VERSION
+        self.assertTrue(plan())
+        c["msgs"][0]["fwd"] = True
+        self.assertFalse(plan())
+
     def test_categories_languages_and_context(self):
         self.assertEqual(self.by_id["plov_admin"]["category"], "national")
         self.assertEqual(self.by_id["plov_admin"]["lang"], "ru")

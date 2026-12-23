@@ -359,6 +359,7 @@ def msg_to_dict(m) -> dict | None:
         "id": m.id,
         "date": analyze.parse_dt(m.date).isoformat(),
         "text": text[:600], "ru": outreach_rules.writes_russian([text]),
+        "ru_version": outreach_rules.RU_EVIDENCE_VERSION,
         "views": getattr(m, "views", None),
         "fwd": bool(getattr(m, "fwd_from", None)),
         "urls": list(dict.fromkeys(urls)),
@@ -373,8 +374,9 @@ _logo_budget = 8
 async def logo_hint(client, c):
     global _logo_budget
     if (_logo_budget <= 0 or not os.getenv("LF_SEARCH_DAY") or not c.get("username")
-            or not c.get("msgs") or c.get("avatar_ru")
-            or any(m.get("ru") and not m.get("fwd") for m in c.get("msgs", []))
+            or not c.get("msgs")
+            or (c.get("avatar_ru") and c.get("avatar_ru_version") == outreach_rules.RU_EVIDENCE_VERSION)
+            or any(m.get("ru_version") == outreach_rules.RU_EVIDENCE_VERSION and m.get("ru") and not m.get("fwd") for m in c.get("msgs", []))
             or outreach_rules.writes_russian([c.get("title"), c.get("about")])
             or not (analyze.extract_mentions(c["about"]) or analyze.extract_phones(c["about"]))):
         return
@@ -387,6 +389,7 @@ async def logo_hint(client, c):
         data = await client.download_profile_photo(peer, file=bytes, download_big=False)
         if data:
             c["avatar_ru"] = await asyncio.to_thread(avatar_text.russian, data)
+            c["avatar_ru_version"] = outreach_rules.RU_EVIDENCE_VERSION
     except errors.FloodWaitError as e:
         raise FloodTooLong(int(e.seconds)) from e
     except ACCOUNT_BROKEN + (errors.PeerFloodError,):
