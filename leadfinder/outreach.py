@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import asyncio
 import json
 import logging
@@ -472,8 +473,16 @@ async def deliver(client, item: dict, st: OutreachState, now: datetime,
         return "error"
     st.counters = counters
     st.sent[item["id"]] = {"recipient": chosen, "venue": item["venue"], "text": text, "category": item["category"],
+                           "source": item.get("source",""), "peer_id": getattr(entity,"id",None),
                            "lang": item["lang"], "at": (at or now).isoformat(), "date": today, "account": account,
                            "scheduled": bool(at), "reserve": bool(item.get("reserve"))}
+    if os.getenv("LF_EPOCH"):
+        try:
+            import client_store
+            me=await client.get_me()
+            await asyncio.to_thread(client_store.register,me.id,entity.id,st.sent[item["id"]])
+        except Exception as exc:
+            log.warning("Registry deferred to organizer (%s)",type(exc).__name__)
     log.info("Отправлено %s (%s): «%s»", ("@" + chosen) if item["recipients"] else chosen, item["venue"], text)
     return "sent"
 

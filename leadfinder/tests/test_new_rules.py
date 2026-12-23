@@ -53,8 +53,8 @@ class FolderTests(unittest.TestCase):
         offer = (True, "Могу бесплатно показать пример своей работы")
         self.assertEqual(organize.folder_for([(True, "Здравствуйте")], "x", set()), "Не лиды")
         self.assertEqual(organize.folder_for([offer, (False, "Да, покажите")], "x", set()), "Лиды")
-        self.assertIsNone(organize.folder_for([offer, (False, "Нет, спасибо")], "x", set()))
-        self.assertIsNone(organize.folder_for([(True, "Здравствуйте"), (False, "Да, здравствуйте")], "x", set()))
+        self.assertEqual(organize.folder_for([offer, (False, "Нет, спасибо")], "x", set()), "Не лиды")
+        self.assertEqual(organize.folder_for([(True, "Здравствуйте"), (False, "Да, здравствуйте")], "x", set()), "Не лиды")
         self.assertEqual(organize.folder_for([(False, "слушаю")], "Cafe_X", {"cafe_x"}), "Лиды")
 
 

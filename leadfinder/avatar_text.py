@@ -24,11 +24,15 @@ def model():
         return None
 
 
-def russian(data):
+def read_logo(data):
     import tesserocr
     from PIL import Image
     with Image.open(BytesIO(data)) as im:
         if max(im.size) > 1024:
-            return False
+            return ""
         text = tesserocr.image_to_text(im.convert("L"), lang="rus", path=model().name, psm=tesserocr.PSM.SPARSE_TEXT)
-    return writes_russian([text])
+    return text[:1200]
+
+
+def russian(data):
+    return writes_russian([read_logo(data)])

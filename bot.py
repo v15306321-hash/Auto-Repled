@@ -33,6 +33,9 @@ import mini
 import pricing
 import sales_dialog as sales
 import sales_intent as intent
+import client_dialog as dialogue
+import media_input
+from leadfinder import client_store as store
 import quote_flow as quote
 import demo_library
 
@@ -173,10 +176,11 @@ Telegram-боты:
 Как вести беседу:
 - Прочитай последние сообщения вместе. Говори на языке клиента. Используй одну конкретную
   деталь, которую он действительно сообщил. Не переноси факты из других диалогов.
-- При знакомстве сначала представь Влада и студию Avenue Digital, объясни, чем мы занимаемся
-  и почему написали. Если уже представились, не повторяйся. При простом приветствии или имени
-  не предполагай, что клиент ищет подрядчика. Не начинай с вопроса про задачу, выбор сайта
-  или бота, бюджет или сроки. После имени спроси о бизнесе, если он ещё не известен.
+- На одно приветствие спроси только, как обращаться. До ответа на этот вопрос
+  не рекламируй студию. Когда клиент назвал имя, поздоровайся с ним по имени, представь
+  Влада и Avenue Digital и объясни, чем мы занимаемся. Дальше не повторяй знакомство.
+  Если клиент сразу задаёт вопрос, отвечай по делу. Уже известную сферу не переспрашивай.
+  Не начинай с вопроса про задачу, выбор сайта или бота, бюджет или сроки.
 - Если клиент сам задал конкретный вопрос, ответь по сути. Если приняли за покупателя,
   проясни это. Не проси передать предложение руководству по умолчанию.
 - Не привязывайся к городу. Никогда не называй все компании заведениями. Не выдумывай нишу,
@@ -383,8 +387,141 @@ def log_rights(conn) -> None:
     logging.info("Право «Читать сообщения»: %s", "есть" if can_read else "НЕТ — галочки «прочитано» ставиться не будут")
 
 
+# Telegram's Business stream includes messages written by the owner as well.
+conversation_locks = defaultdict(asyncio.Lock)
+active_connection = {}
+check_wakeup = asyncio.Event()
+check_task = None
+
+
+async def persist_profile(conn_id,chat_id,stopped=None):
+    if store.enabled() and customer(chat_id):
+        state = dict(stopped if stopped is not None else memory["sales_state"].get(str(chat_id),{}))
+        state["connection"] = conn_id
+        await store.safe(store.save,await owner_id(conn_id),chat_id,state)
+
+
+async def record_answer(conn_id,chat_id,answer):
+    if store.enabled() and customer(chat_id):
+        await store.safe(store.append,await owner_id(conn_id),chat_id,None,"assistant",answer,"studio")
+
+
+async def collect_event(message,me,is_owner,text):
+    cid = message.chat.id
+    conn = message.business_connection_id
+    if not store.enabled() or not customer(cid):
+        return True
+    content = text or describe_media(message) or "[вложение]"
+    result = await store.safe(store.append,me,cid,message.message_id,
+                              "assistant" if is_owner else "user",content,"owner" if is_owner else "client",True)
+    changed = active_connection.get(cid) not in (None,conn)
+    active_connection[cid] = conn
+    if changed:
+        history[cid].clear()
+        memory["sales_state"].pop(str(cid),None)
+        client_chats.discard(cid)
+        awaiting_example.discard(cid)
+        client_names.pop(cid,None)
+        client_labels.pop(cid,None)
+    if not result:
+        return False
+    inserted,profile,rows = result
+    if not inserted:
+        return False
+    if profile.get("stopped"):
+        handed_off.add(cid)
+    elif profile:
+        remember_sales(cid,profile)
+    elif memory["sales_state"].get(str(cid),{}).get("connection") not in (None,conn):
+        memory["sales_state"].pop(str(cid),None)
+    if len(rows)>1:
+        history[cid].clear()
+        history[cid].extend(rows[-20:-1])
+    return True
+
+
+async def pitch(data,rows):
+    async def short_ask(messages,prompt):
+        try:
+            return await asyncio.wait_for(ask_model(messages,prompt),timeout=25)
+        except Exception:
+            return None
+    context = await dialogue.for_model(rows,{},short_ask)
+    while context and context[0]["role"]!="user":
+        context.pop(0)
+    return await dialogue.recommend(data,context,short_ask)
+
+
+async def deliver_check(jid,key,data):
+    cid,conn=data["chat"],data["conn"]
+    if not allowed_owner(data["owner"]) or await owner_id(conn)!=data["owner"]:
+        return
+    def available():
+        return (not memory["paused"] and active_connection.get(cid,conn)==conn and
+                cid not in handed_off and cid not in waiting_owner and
+                time.time()>=paused_until.get(cid,0))
+    rows = await store.safe(store.history,key)
+    if not rows or rows[-1]["role"]!="user" or not available():
+        return
+    answer = await pitch(data,rows)
+    if not available() or not await store.safe(store.current,jid):
+        return
+    async with conversation_locks[cid]:
+        if not available() or not await store.safe(store.claim_delivery,jid):
+            return
+        if not history[cid]:
+            history[cid].extend(rows[-20:])
+        state = dict(data["state"],stage="discovery",last_question=answer,product="site",
+                     awaiting_bot=data.get("result")=="clarify",checked=data.get("result","unknown"),
+                     mentioned_bots=data.get("mentions",{}))
+        if not state.get("niche"):
+            state["niche"]=sales.sector(data.get("context",""))
+        if not state.get("introduced"):
+            answer=intent.identify(answer,data["lang"])
+            state["introduced"]=True
+        await direct_reply(cid,conn,list(history[cid]),answer,state)
+
+
+async def check_loop():
+    check_wakeup.set()  # recover waiting checks after restarts
+    while True:
+        await check_wakeup.wait()
+        check_wakeup.clear()
+        found=await store.safe(store.results)
+        if found is None or found[0]:
+            check_wakeup.set()
+        for jid,key,data in found[1] if found else []:
+            try:
+                await deliver_check(jid,key,data)
+            except Exception as exc:
+                logging.warning("Customer check reply failed (%s)",type(exc).__name__)
+        await asyncio.sleep(12)
+
+
+async def entry_role(message,owner,is_owner,text):
+    if not store.enabled() or not customer(message.chat.id):
+        return "skip"
+    return await store.safe(store.access,owner,message.chat.id,is_owner,message.message_id,text,message.date)
+
+
+async def managed(conn,chat):
+    if not store.enabled():
+        return False
+    if active_connection.get(chat,conn)!=conn:
+        return False
+    return await store.safe(store.permitted,store.customer(await owner_id(conn),chat))
+
+
 @dp.business_message()
 async def on_message(message: Message):
+    if message.sender_business_bot or (message.from_user and getattr(message.from_user,"is_bot",False)):
+        return
+    cancel_pending(message.chat.id)
+    async with conversation_locks[message.chat.id]:
+        await business_event(message)
+
+
+async def business_event(message: Message):
     # Сообщения, которые отправил сам бот от имени владельца, не считаем ответом владельца
     if message.sender_business_bot:
         return
@@ -398,6 +535,26 @@ async def on_message(message: Message):
 
     is_owner = bool(message.from_user and message.from_user.id == me)
 
+    role = await entry_role(message,me,is_owner,text)
+    if role not in ("greeting","client","reminder"):
+        if role=="manual":
+            cancel_pending(chat_id)
+            leads.pop(chat_id,None)
+            client_chats.discard(chat_id)
+            history.pop(chat_id,None)
+            waiting_owner.pop(chat_id,None)
+            memory["sales_state"].pop(str(chat_id),None)
+            mark_dirty()
+        return
+    if role=="client":
+        client_chats.add(chat_id)
+        if (not memory["paused"] and chat_id not in handed_off and chat_id not in waiting_owner
+                and time.time()>=paused_until.get(chat_id,0)):
+            recognized = await media_input.interpret(bot,message,GEMINI_API_KEY,GEMINI_MODELS)
+            if recognized and not (text and recognized=="[UNREADABLE]"):
+                text = "\n".join(t for t in (text,recognized) if t)
+    if not await collect_event(message,me,is_owner,text):
+        return
     if message.from_user and not is_owner:
         uname = message.from_user.username
         client_labels[chat_id] = f"@{uname}" if uname else message.from_user.full_name
@@ -410,7 +567,7 @@ async def on_message(message: Message):
     # сам подхватить разговор, когда клиент ответит.
     if is_owner:
         # Автоматическое напоминание не повод молчать: на него клиент как раз и должен получить ответ
-        if text and REMINDER_RX.search(text):
+        if role=="reminder" or (text and REMINDER_RX.search(text)):
             history[chat_id].append({"role": "assistant", "content": text})
             logging.info("Чат %s (%s): ушло напоминание, продолжаю отвечать", chat_id, label(chat_id))
             return
@@ -430,12 +587,13 @@ async def on_message(message: Message):
         cancel_pending(chat_id)
         # учимся после паузы: это долго, и бот не должен успеть ответить поверх вас
         if first_greeting:
+            await persist_profile(message.business_connection_id,chat_id)
             await save_memory()
         elif text and client_already_wrote:
             await learn_from_owner(chat_id, text)
         return
 
-    media = describe_media(message)
+    media = None if text else describe_media(message)
     if not text and not media:
         logging.info("Чат %s (%s): сообщение без текста и вложений — пропускаю", chat_id, label(chat_id))
         return
@@ -454,7 +612,7 @@ async def on_message(message: Message):
         logging.info("Чат %s (%s): передан вам — бот молчит", chat_id, label(chat_id))
         return
     state = memory["sales_state"].get(str(chat_id), {})
-    if (chat_id in awaiting_example or state.get("design") or state.get("shown")) and is_example_media(message):
+    if (chat_id in awaiting_example or state.get("design") or state.get("shown")) and any(getattr(message,k,None) for k in ("photo","document","video")) and not intent.opening(text or ""):
         # Batch a photo/file and its caption. The owner will inspect the content.
         history[chat_id][-1]["content"] += " [REFERENCE_FILE]"
         text = text or "[REFERENCE_FILE]"
@@ -741,7 +899,7 @@ def remember_sales(chat_id, state):
 
 async def direct_reply(chat_id, conn_id, raw, answer, state, *, estimate=False):
     """Same pause, duplicate and owner-intervention checks for introductions and quotes."""
-    if memory["paused"] or chat_id in handed_off or time.time() < paused_until.get(chat_id,0):
+    if memory["paused"] or chat_id in handed_off or time.time() < paused_until.get(chat_id,0) or not await managed(conn_id,chat_id):
         return
     await mark_read(conn_id, chat_id)
     if (memory["paused"] or chat_id in handed_off or list(history[chat_id]) != raw
@@ -757,11 +915,13 @@ async def direct_reply(chat_id, conn_id, raw, answer, state, *, estimate=False):
             await hand_off(conn_id, chat_id, "review")
         return
     history[chat_id].append({"role":"assistant", "content":answer})
+    await record_answer(conn_id,chat_id,answer)
     bump("replies",chat_id)
     if estimate:
         await hand_off(conn_id,chat_id,"estimate")
         return
     remember_sales(chat_id, state)
+    await persist_profile(conn_id,chat_id)
     await save_memory()
 
 
@@ -782,7 +942,7 @@ async def reply(chat_id: int, conn_id: str):
     # Если первая реплика в истории — ваша, значит диалог начали именно вы (холодный контакт),
     # а не клиент. Для модели это важный контекст, но сама история для API должна начинаться
     # с реплики клиента — поэтому выносим это отдельной строкой в системный промпт.
-    previous = memory["sales_state"].get(str(chat_id), {})
+    previous = dict(memory["sales_state"].get(str(chat_id), {}))
     cold = bool(previous.get("cold") or chat_id in client_chats or raw and raw[0]["role"] == "assistant")
     system_prompt = customer_prompt(user_lang(chat_id)) + extra_prompt()
     if raw and raw[0]["role"] == "assistant" and not previous.get("introduced"):
@@ -804,6 +964,14 @@ async def reply(chat_id: int, conn_id: str):
         )
 
     msgs = list(raw)
+    if store.enabled() and customer(chat_id):
+        archive = await store.safe(store.history,store.customer(await owner_id(conn_id),chat_id))
+        if list(history[chat_id]) != raw or active_connection.get(chat_id,conn_id)!=conn_id:
+            return
+        if archive and raw and archive[-1]["role"]==raw[-1]["role"]:
+            msgs=archive
+            if "[REFERENCE_FILE]" in raw[-1]["content"]:
+                msgs[-1]["content"] += " [REFERENCE_FILE]"
     while msgs and msgs[0]["role"] != "user":   # API требует начинать с user
         msgs.pop(0)
     if not msgs or msgs[-1]["role"] != "user":
@@ -817,26 +985,52 @@ async def reply(chat_id: int, conn_id: str):
         return
     if action == "quiet":
         return
+    if latest.strip()=="[UNREADABLE]":
+        if previous.get("retry_media"):
+            return
+        answer={"ru":"Не удалось разобрать сообщение. Можете написать словами?",
+                "uz":"Xabarni tushunolmadim. Matn bilan yozib yubora olasizmi?",
+                "en":"I couldn’t make out that message. Could you send it as text?"}[lang]
+        await direct_reply(chat_id,conn_id,raw,answer,dict(previous,retry_media=True,last_question=answer))
+        return
+    name,known_niche=dialogue.facts(msgs,previous)
+    if not name and previous.get("stage")=="name":
+        name=dialogue.extract_name(latest,True)
+    niche = sales.sector(latest) or known_niche or niche
+    previous.update(name=name,niche=niche)
+    if name:
+        system_prompt += f"\nКлиент просил обращаться к нему «{one_line(name,60)}». Не спрашивай его имя снова."
+    if niche and niche!="unclear":
+        system_prompt += "\nСфера клиента уже известна. Не переспрашивай о ней."
     opening = intent.opening(latest)
     if opening:
-        lang, occasion = opening
-        if previous.get("introduced") and occasion == "hello":
-            return
-        if occasion == "hello" and previous.get("stage") not in (None, "greeted"):
-            return
-        if previous.get("introduced"):
-            answer = {
-                "ru":"Хотел познакомиться и понять, чем мы можем быть вам полезны. Удобно сейчас немного пообщаться?",
-                "uz":"Tanishib, qanday yordam bera olishimizni bilmoqchi edim. Hozir gaplashish qulaymi?",
-                "en":"I wanted to get to know your business and see how we might help. Is this a good time to chat?",
-            }[lang]
+        lang,occasion=opening
+        if occasion=="hello":
+            if previous.get("asked_name") or previous.get("introduced") or previous.get("stage") not in (None,"greeted","name"):
+                return
+            answer = dialogue.meet(name,lang) if name else dialogue.ASK[lang]
         else:
-            answer = intent.introduction(lang, purpose=occasion=="purpose")
-        state = dict(previous, cold=cold, introduced=True, lang=lang,
-                     stage="name" if occasion=="hello" else "permission",
-                     last_question=answer, niche=niche, product=product)
+            answer = intent.introduction(lang,purpose=True)
+        asked = not name and occasion=="hello"
+        state = dict(previous,cold=cold,asked_name=asked,introduced=not asked,lang=lang,
+                     stage="name" if asked else "discovery",last_question=answer,product=product)
         await direct_reply(chat_id,conn_id,raw,answer,state)
         return
+    if name and not previous.get("introduced") and dialogue.name_only(latest,name) and not niche:
+        lang=previous.get("lang",lang)
+        answer = dialogue.meet(name,lang)
+        state = dict(previous,cold=cold,introduced=True,lang=lang,stage="discovery",last_question=answer,product=product)
+        await direct_reply(chat_id,conn_id,raw,answer,state)
+        return
+    explicit = dialogue.check_request(latest,previous)
+    if explicit is not None and store.enabled() and customer(chat_id):
+        data = dict(owner=await owner_id(conn_id), chat=chat_id, conn=conn_id, event=last_client_msg.get(chat_id),
+                    username=client_labels.get(chat_id,"").lstrip("@") if client_labels.get(chat_id,"").startswith("@") else "",
+                    lang=lang,niche=niche,explicit=explicit,own_bot=bot.id,
+                    state=dict(previous,cold=cold,lang=lang,niche=niche))
+        if await store.safe(store.enqueue,data):
+            check_wakeup.set()
+            return
     merchant = action == "merchant"
     qualified = intent.specific(latest, previous)
     has_bot = intent.existing_bot(latest)
@@ -848,7 +1042,7 @@ async def reply(chat_id: int, conn_id: str):
         system_prompt += "\nОтветь на узбекском языке в алфавите клиента."
     getting_acquainted = (not qualified and action in ("reply","merchant") and not previous.get("shown")
                           and not previous.get("design") and previous.get("stage") != "scope")
-    first_contact = getting_acquainted and previous.get("stage") in (None, "greeted") and not previous.get("introduced")
+    first_contact = getting_acquainted and previous.get("stage") in (None, "greeted","name") and not previous.get("introduced")
     if first_contact:
         system_prompt += "\nПрограмме доступна подпись Влада и студии. Сразу объясни, чем занимается студия, и обозначь цель знакомства."
     if getting_acquainted:
@@ -896,6 +1090,7 @@ async def reply(chat_id: int, conn_id: str):
     if action == "show" and not item:
         action = "alternative"
     system_prompt += sales.instructions(action, niche, product, item, previous)
+    msgs = await dialogue.for_model(msgs,previous,ask_model)
 
     # Обход: перебор всех моделей до MODEL_WAIT_SECONDS. Если никто не ответил — пауза
     # ROUND_PAUSE_MINUTES и новый обход, всего MODEL_ROUNDS раз. Если клиент за это время
@@ -962,7 +1157,7 @@ async def reply(chat_id: int, conn_id: str):
         premature = not qualified and not item and re.search(
             r"уточн(?:ю|им) у|передам (?:вас|влад|ваш)|верн[её]мся с расч|свяжется с вами|"
             r"нужен ваш ответ|i.ll get back to you|our manager will", answer,re.I)
-        if getting_acquainted and intent.premature_pitch(answer):
+        if (name and dialogue.ASKED.search(answer)) or (getting_acquainted and intent.premature_pitch(answer)):
             premature = True
             rejected_pitch = True
         if not premature and (not hold_prices or not quote.AMOUNT.search(answer)) and sales.valid(answer, item, niche) and ((final and not questions) or
@@ -984,8 +1179,10 @@ async def reply(chat_id: int, conn_id: str):
             await direct_reply(chat_id,conn_id,raw,answer,dict(previous,stage="discovery",last_question=answer))
         return
 
-    if first_contact and "avenue digital" not in answer.lower():
+    if first_contact:
         answer = intent.identify(answer, "uz" if uz else "en" if en else lang)
+        if name and name.casefold() not in answer.casefold() and lang=="ru":
+            answer=f"{name}, приятно познакомиться! {answer}"
     album = bool(item and not item.own)
     if item:
         language = "uz" if uz else "en" if en else lang
@@ -1005,7 +1202,7 @@ async def reply(chat_id: int, conn_id: str):
         return
 
     await mark_read(conn_id, chat_id)
-    if memory["paused"] or chat_id in handed_off or list(history[chat_id]) != raw:
+    if memory["paused"] or chat_id in handed_off or list(history[chat_id]) != raw or not await managed(conn_id,chat_id):
         return
     try:
         if album:
@@ -1030,6 +1227,7 @@ async def reply(chat_id: int, conn_id: str):
         logging.info("Чат %s: бот приостановлен вами в Telegram, ответ не отправлен", chat_id)
         return
     history[chat_id].append({"role": "assistant", "content": answer})
+    await record_answer(conn_id,chat_id,answer)
     bump("replies", chat_id)
     logging.info("Чат %s (%s): ответ отправлен", chat_id, label(chat_id))
     if final:
@@ -1047,10 +1245,11 @@ async def reply(chat_id: int, conn_id: str):
             stage = "name"
         elif discovery or re.search(r"чем (?:вы )?занима|сфер[aаыеу]|what do you (?:do|sell)|what.*business|shug.ullan", answer, re.I):
             stage = "discovery"
-    remember_sales(chat_id, dict(stage="design" if album_quote else stage, design="choose" if album_quote else "", niche=niche, product=product, lang=lang, cold=cold, service=kind,
+    remember_sales(chat_id, dict(previous,stage="design" if album_quote else stage, design="choose" if album_quote else "", niche=niche, product=product, lang=lang, cold=cold, service=kind,
         shown=bool(item or previous.get("shown")), awaiting=chat_id in awaiting_example,
         last_question=one_line(strip_private(answer),240), merchant=merchant or previous.get("merchant",False),
         rescued=rescued, introduced=previous.get("introduced",False) or "avenue digital" in answer.lower()))
+    await persist_profile(conn_id,chat_id)
     await save_memory()
 
 
@@ -1125,6 +1324,7 @@ async def hand_off(conn_id: str, chat_id: int, reason="design") -> None:
     memory["handed_off"] = (memory["handed_off"] + [chat_id])[-500:]
     if reason != "stop":
         bump("handoffs", chat_id)
+    await persist_profile(conn_id,chat_id,dict(state,stopped=True,qualified=reason in ("handoff","estimate","design")))
     mark_dirty()
     await save_memory()
     if reason == "stop":
@@ -1358,6 +1558,7 @@ async def check_leads_once():
         try:
             await bot.send_message(chat_id, text, business_connection_id=lead["conn_id"])
             history[chat_id].append({"role": "assistant", "content": text})
+            await record_answer(lead["conn_id"],chat_id,text)
         except Exception:
             logging.exception("Не удалось отправить напоминание в чат %s", chat_id)
         lead["sent"] = True  # в любом случае не пытаемся снова
@@ -2348,16 +2549,22 @@ async def set_commands():
 
 
 async def on_shutdown():
+    if check_task:
+        check_task.cancel()
+        await asyncio.gather(check_task,return_exceptions=True)
     if memory_dirty:
         await save_memory()
 
 
 async def on_startup():
+    global check_task
     await load_memory()
+    if store.enabled():
+        check_task=asyncio.create_task(check_loop())
     if not memory.get("client_since"):
         memory["client_since"] = datetime.now(TASHKENT).strftime("%d.%m.%Y %H:%M")
         mark_dirty()
-    asyncio.create_task(lead_followup_loop())
+    # Follow-ups belong to the verified outreach session in managed_threads.
     asyncio.create_task(memory_loop())
     if os.getenv("LF_MODE") == "live":
         import audit_metrics

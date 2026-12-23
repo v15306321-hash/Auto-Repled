@@ -243,6 +243,18 @@ class ReadOnlyTests(unittest.TestCase):
                 self.assertEqual(src.count("send_message("), 1)
                 self.assertIn('send_message(p["entity"], p["text"])', src)
                 allowed = {"send_message"}
+            if f.name == "bot_check.py":
+                self.assertEqual(src.count("send_message("), 1)
+                self.assertIn('send_message(peer,"/start")', src)
+                self.assertEqual(src.count("delete_dialog("), 1)
+                self.assertIn("delete_dialog(peer,revoke=False)", src)
+                allowed = {"send_message"}
+            if f.name=="managed_threads.py":
+                self.assertEqual(src.count("send_message("),1)
+                self.assertIn("send_message(entity,store.REMINDER)",src)
+                self.assertEqual(src.count("delete_dialog("),1)
+                self.assertIn("delete_dialog(entity,revoke=False)",src)
+                allowed={"send_message"}
             for token in forbidden:
                 if token in allowed:
                     continue

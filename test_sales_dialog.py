@@ -23,6 +23,7 @@ class Dialogue(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.loader.stop)
         fixtures = dict(memory={}, history=defaultdict(lambda:deque(maxlen=20)), bot=self.api,
                         owner_id=AsyncMock(return_value=123), ask_model=AsyncMock(),
+                        entry_role=AsyncMock(return_value="greeting"),managed=AsyncMock(return_value=True),active_connection={},last_client_msg={},
                         mark_read=AsyncMock(), save_memory=AsyncMock(), handed_off=set(),
                         awaiting_example=set(), notified_leads=set(), paused_until={}, leads={},
                         waiting_owner={}, client_chats=set(), pending={}, client_names={}, client_labels={}, PORTFOLIO={})
@@ -190,7 +191,8 @@ class Dialogue(unittest.IsolatedAsyncioTestCase):
         self.h.append(dict(role="assistant",content="Здравствуйте"))
         reply, = await self.say("Я Иван","Лендинг от $130. Хотите?", "Каким бизнесом вы занимаетесь?")
         self.assertNotIn("130",reply)
-        self.assertNotIn("$130", self.b.ask_model.await_args.args[1])
+        self.b.ask_model.assert_not_awaited()
+        self.assertIn("Иван",reply)
 
     async def test_only_ours_correct(self):
         msg, = await self.say("Покажите только ваши работы для магазина одежды","У нас есть каталог. А какие фильтры нужны вам?")
@@ -352,9 +354,7 @@ class Dialogue(unittest.IsolatedAsyncioTestCase):
         self.h.clear()
         msg, = await self.say("Добрый день")
         self.b.ask_model.assert_not_awaited()
-        self.assertIn("Влад",msg)
-        self.assertIn("Avenue Digital",msg)
-        self.assertIn("Как к вам обращаться?",msg)
+        self.assertEqual(msg,"Как к вам обращаться?")
         self.assertNotRegex(msg,r"задач|нужен|планируете")
         self.assertEqual(msg.count("?"),1)
         self.assert_open()
@@ -364,7 +364,7 @@ class Dialogue(unittest.IsolatedAsyncioTestCase):
 
     async def test_unknown_initiator(self):
         msg, = await self.say("Добрый день! 👋","Нужен сайт или бот?")
-        self.assertIn("Avenue Digital",msg)
+        self.assertEqual(msg,"Как к вам обращаться?")
         self.assertNotIn("нужен",msg.lower())
         self.b.ask_model.assert_not_awaited()
 
@@ -377,7 +377,7 @@ class Dialogue(unittest.IsolatedAsyncioTestCase):
 
     async def test_english_intro(self):
         msg, = await self.say("Hello 👋")
-        self.assertIn("Vlad from Avenue Digital",msg)
+        self.assertEqual(msg,"What should I call you?")
         self.assertEqual(msg.count("?"),1)
         self.b.ask_model.assert_not_awaited()
 
@@ -400,7 +400,9 @@ class Dialogue(unittest.IsolatedAsyncioTestCase):
         msg, = await self.say("Сергей", "Какая задача перед вами стоит — нужен сайт, Telegram-бот или планируете другой проект?",
                               "Сергей, приятно познакомиться. Чем вы занимаетесь? [DISCOVERY]")
         self.assertIn("занимаетесь",msg)
-        self.assertNotIn("сайт",msg)
+        self.assertIn("Сергей, приятно",msg)
+        self.assertIn("Avenue Digital",msg)
+        self.assertNotIn("нужен",msg)
         self.assert_open()
 
     def test_multilingual_opening(self):
@@ -425,6 +427,46 @@ class Dialogue(unittest.IsolatedAsyncioTestCase):
     async def test_name_followed_by_two_bad_suggestions(self):
         await self.say("Здравствуйте")
         msg, = await self.say("Иван","Вам нужен сайт?", "Что вам нужно, бот или сайт?")
-        self.assertNotIn("сайт",msg)
+        self.assertIn("Иван, приятно",msg)
+        self.assertIn("Влад",msg)
+        self.assertNotIn("нужен",msg)
         self.assertEqual(msg.count("?"),1)
         self.assert_open()
+
+    async def test_personal_never_downloaded(self):
+        self.b.entry_role.return_value="skip"
+        msg=NS(sender_business_bot=None,chat=NS(id=self.cid),text=None,caption=None,voice=NS(),
+               from_user=NS(id=self.cid),business_connection_id="biz")
+        await self.b.on_message(msg)
+        self.api.download.assert_not_awaited()
+        self.api.send_message.assert_not_awaited()
+        self.b.ask_model.assert_not_awaited()
+        self.assertFalse(self.h)
+
+    async def test_sticker_greeting_end_to_end(self):
+        self.b.entry_role.return_value="client"
+        msg=NS(sender_business_bot=None,chat=NS(id=self.cid),text=None,caption=None,sticker=NS(emoji="👋"),
+               from_user=NS(id=self.cid,username=None,full_name="Магазин"),business_connection_id="biz",message_id=32)
+        with patch.object(self.b.media_input,"interpret",AsyncMock(return_value="Ассаляму алейкум")),patch.object(self.b,"DEBOUNCE_SECONDS",0):
+            await self.b.on_message(msg)
+            await self.b.pending[self.cid]
+        self.assertEqual(self.api.send_message.await_args.args[1],"Sizga qanday murojaat qilay?")
+        self.b.ask_model.assert_not_awaited()
+
+    async def test_owner_takes_over(self):
+        self.b.entry_role.return_value="manual"
+        msg=NS(sender_business_bot=None,chat=NS(id=self.cid),text="Отвечу сам",caption=None,
+               from_user=NS(id=123),business_connection_id="biz")
+        await self.b.on_message(msg)
+        self.assertFalse(self.h)
+        self.api.send_message.assert_not_awaited()
+        self.b.ask_model.assert_not_awaited()
+
+    async def test_existing_bot_enqueued(self):
+        self.b.last_client_msg[self.cid]=25
+        self.b.client_labels[self.cid]="@verified"
+        with patch.object(self.b.store,"enabled",return_value=True),patch.object(self.b.store,"customer",return_value=b"x"),patch.object(self.b.store,"safe",AsyncMock(side_effect=[[],True])) as call:
+            self.assertEqual(await self.say("У меня есть бот, что можешь предложить?"),[])
+            self.assertIs(call.await_args.args[0],self.b.store.enqueue)
+            self.assertEqual(call.await_args.args[1]["username"],"verified")
+        self.b.ask_model.assert_not_awaited()
