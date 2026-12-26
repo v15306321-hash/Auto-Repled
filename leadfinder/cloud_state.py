@@ -1,6 +1,7 @@
 """Bound the resident size of channel messages in cloud subprocesses."""
 import json
 import tempfile
+import zlib
 import ijson
 from decimal import Decimal
 
@@ -24,7 +25,7 @@ class Candidate(dict):
     def __setitem__(self,key,value):
         if key!="msgs":
             return super().__setitem__(key,value)
-        buf=json.dumps(value,ensure_ascii=False).encode()
+        buf=zlib.compress(json.dumps(value,ensure_ascii=False).encode(),1)
         self.file.seek(0,2)
         self.offset=(self.file.tell(),len(buf))
         self.file.write(buf)
@@ -34,7 +35,7 @@ class Candidate(dict):
             return super().get(key,default)
         start,size=self.offset
         self.file.seek(start)
-        return json.loads(self.file.read(size))
+        return json.loads(zlib.decompress(self.file.read(size)))
 
     def materialize(self):
         row=dict(self)
@@ -54,15 +55,16 @@ def load(state):
     return state
 
 def write(state,path):
-    with path.open("w",encoding="utf8") as f:
+    with path.open("w",encoding="utf8",newline="\n") as f:
         f.write('{"daily":')
         json.dump(getattr(state,"daily",None),f,ensure_ascii=False)
         f.write(',"queries_done":')
         json.dump(sorted(state.queries_done),f,ensure_ascii=False)
-        f.write(',"candidates":{')
+        # Keep daily progress and each group of candidates in independent blocks.
+        f.write(',"candidates":{\n')
         for index,(key,row) in enumerate(state.candidates.items()):
             if index:
-                f.write(",")
+                f.write(",\n" if index%8==0 else ",")
             f.write(json.dumps(key)+":")
             record=row.materialize() if isinstance(row,Candidate) else row
             f.write(json.dumps(record,ensure_ascii=False))

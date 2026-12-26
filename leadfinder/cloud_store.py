@@ -7,6 +7,7 @@ import sqlite3
 import tempfile
 import uuid
 import zlib
+from itertools import islice
 from pathlib import Path
 from contextlib import closing
 
@@ -45,20 +46,53 @@ def seal(sid,name,payload):
 def unpack(sid,name,body):
     return cipher().decrypt(body[:12],body[12:],f"{sid}/{name}".encode())
 
-def put(db,sid,path):
+def save_index(path,sid,checksum,blocks):
+    # Local hint only. Never required for restore, never trusted across versions.
+    try:
+        raw=json.dumps([checksum,blocks]).encode()
+        path.with_suffix(".blocks").write_bytes(seal(sid,"state-index",raw))
+    except OSError:
+        pass
+
+def previous_blocks(path,sid,checksum):
+    from cryptography.exceptions import InvalidTag
+    try:
+        raw=path.with_suffix(".blocks").read_bytes()
+        old,blocks=json.loads(unpack(sid,"state-index",raw))
+        if old==checksum:
+            return blocks
+    except (OSError,ValueError,InvalidTag):
+        pass
+    return []
+
+def put(db,sid,path,*,state_hash=None):
     name=path.name
-    db.execute("DELETE FROM lf_blob WHERE snapshot=%s AND split_part(name,':',1)=%s",(sid,name))
+    incremental=name=="state.json" and state_hash is not None
+    previous=previous_blocks(path,sid,state_hash) if incremental else []
+    blocks=[]
+    if not previous:
+        db.execute("DELETE FROM lf_blob WHERE snapshot=%s AND split_part(name,':',1)=%s",(sid,name))
     with path.open("rb") as f, db.cursor() as cursor:
         def parts():
             i=0
             while True:
-                block=f.read(1048576)
+                block=f.readline(1048576) if incremental else f.read(1048576)
                 if not block and i:
                     break
                 key=f"{name}:{i:06d}"
-                yield sid,key,seal(sid,key,zlib.compress(block,3))
+                if incremental:
+                    blocks.append(hashlib.sha256(block).hexdigest())
+                if i>=len(previous) or blocks[i]!=previous[i]:
+                    yield sid,key,seal(sid,key,zlib.compress(block,3))
                 i+=1
-        cursor.executemany("INSERT INTO lf_blob VALUES(%s,%s,%s)",parts())
+        rows=parts()
+        while batch:=list(islice(rows,8)):
+            cursor.executemany("""INSERT INTO lf_blob VALUES(%s,%s,%s)
+                ON CONFLICT(snapshot,name) DO UPDATE SET body=excluded.body""",batch)
+    if len(previous)>len(blocks):
+        db.execute("""DELETE FROM lf_blob WHERE snapshot=%s AND split_part(name,':',1)=%s
+                      AND split_part(name,':',2)::int >= %s""",(sid,name,len(blocks)))
+    return blocks
 
 def digest(path):
     with path.open("rb") as f:
@@ -102,14 +136,15 @@ def stage(root):
     print("Verified",sid)
     return sid
 
-def restore(sid,root):
+def restore(sid,root,*,index=False):
     root.mkdir(parents=True,exist_ok=True)
     if any(root.iterdir()):
         raise RuntimeError("Refusing to overwrite existing data")
     with connect() as db:
         raw=db.execute("SELECT manifest FROM lf_snapshot WHERE id=%s FOR SHARE",(sid,)).fetchone()[0]
         manifest=json.loads(unpack(sid,"manifest",raw))
-        with db.cursor(name="restore_files") as cur:
+        blocks=[]
+        with db.cursor(name="restore_files",binary=True) as cur:
             cur.itersize=4
             cur.execute("SELECT name,body FROM lf_blob WHERE snapshot=%s ORDER BY name",(sid,))
             order={}
@@ -117,15 +152,21 @@ def restore(sid,root):
                 name,number=key.rsplit(":",1)
                 if not valid(name) or name not in manifest or int(number)!=order.get(name,0):
                     raise ValueError("Unexpected file or block")
+                block=zlib.decompress(unpack(sid,key,body))
+                if index and name=="state.json":
+                    blocks.append(hashlib.sha256(block).hexdigest())
                 with (root/name).open("ab" if name in order else "xb") as f:
-                    f.write(zlib.decompress(unpack(sid,key,body)))
+                    f.write(block)
                 order[name]=int(number)+1
+        state_hash=manifest.get("state.json")
         for name in order:
             if digest(root/name)!=manifest.pop(name):
                 raise ValueError("Corrupt data")
         if manifest:
             raise ValueError("Missing data")
     validate(root)
+    if index and state_hash:
+        save_index(root/"state.json",sid,state_hash,blocks)
 
 def active(db,sid,epoch):
     row=db.execute("SELECT manifest FROM lf_snapshot WHERE id=%s AND active AND epoch=%s FOR UPDATE",
@@ -151,12 +192,14 @@ def checkpoint(path):
         h=digest(path)
         if manifest.get(path.name)==h:
             return
-        put(db,sid,path)
+        blocks=put(db,sid,path,state_hash=manifest.get(path.name))
         if digest(path)!=h:
             raise RuntimeError("Concurrent write")
         manifest[path.name]=h
         db.execute("UPDATE lf_snapshot SET manifest=%s WHERE id=%s",
                    (seal(sid,"manifest",json.dumps(manifest).encode()),sid))
+    if blocks:
+        save_index(path,sid,h,blocks)
 
 def claim(sid):
     epoch=uuid.uuid4()
@@ -187,7 +230,7 @@ if __name__=="__main__":
                 shutil.copyfile(src,work/src.name)
             if mode=="live":
                 claim(sid)
-            restore(sid,work/"data")
+            restore(sid,work/"data",index=mode=="live")
             print("LF restore verified",sid,flush=True)
             if mode=="verify":
                 subprocess.run([sys.executable,"autopilot.py","--dry-run"],cwd=work,check=True)

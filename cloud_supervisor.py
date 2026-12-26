@@ -5,11 +5,14 @@ import os
 from pathlib import Path
 import signal
 import sys
+import tempfile
 
 async def supervise():
     mode=os.environ["LF_MODE"]
     while True:
         child=None
+        # The child execs autopilot and cannot run its original Python finalizers.
+        workspace=tempfile.TemporaryDirectory(prefix="avenue-worker-",ignore_cleanup_errors=True)
         try:
             if mode=="live":
                 # Allow Render's previous generation to drain before opening sessions.
@@ -17,6 +20,7 @@ async def supervise():
             script=Path(__file__).resolve().parent/"leadfinder"/"cloud_store.py"
             env={k:v for k,v in os.environ.items() if k.startswith("LF_") or
                  k in {"TG_API_ID","TG_API_HASH","PATH","HOME","LANG","VIRTUAL_ENV","LD_LIBRARY_PATH"}}
+            env["TMPDIR"]=workspace.name
             child=await asyncio.create_subprocess_exec(sys.executable,"-u",str(script),"worker",
                 env=env,start_new_session=True)
             code=await child.wait()
@@ -37,6 +41,7 @@ async def supervise():
                     except asyncio.TimeoutError:
                         os.killpg(child.pid,signal.SIGKILL)
                         await child.wait()
+            workspace.cleanup()
         if mode=="verify":
             return
         await asyncio.sleep(600)

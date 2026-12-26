@@ -202,6 +202,10 @@ def add_channel(state: State, ch, query: str, niche: str, city: str | None) -> i
             "username": username, "title": title, "subs": getattr(ch, "participants_count", None),
             "found_day": os.getenv("LF_SEARCH_DAY"), "found_via": [], "niches": [], "city_hint": city, "enriched": False,
         }
+        if hasattr(state, "spool"):
+            # New channels must use the same disk-backed message storage as restored ones.
+            from cloud_state import Candidate
+            c = state.candidates[key] = Candidate(c, state.spool)
     if query not in c["found_via"]:
         c["found_via"].append(query)
     if niche not in c["niches"]:

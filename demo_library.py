@@ -15,7 +15,7 @@ def load(niche):
         rows = db.execute("""
             SELECT position, source_name, digest, content FROM public.lf_demo_video
             WHERE edition=%s AND niche=%s ORDER BY position LIMIT 4
-        """, (VERSION, niche)).fetchall()
+        """, (VERSION, niche), binary=True).fetchall()
     if [row[0] for row in rows] != [1,2,3] or len({r[2] for r in rows}) != 3:
         raise ValueError("No complete set")
     files = []

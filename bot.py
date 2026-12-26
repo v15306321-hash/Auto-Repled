@@ -15,8 +15,6 @@ import logging
 from datetime import datetime, timezone, timedelta
 from collections import defaultdict, deque
 
-import anthropic
-import openai
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.enums import ButtonStyle
@@ -25,8 +23,6 @@ from aiogram.types import (BotCommand, BotCommandScopeChat, BotCommandScopeDefau
                            BusinessConnection, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup,
                            InputMediaDocument, Message)
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
-from anthropic import AsyncAnthropic
-from openai import AsyncOpenAI
 
 import bot_texts as tx
 import mini
@@ -240,6 +236,13 @@ bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
 search = mini.Search(bot, ADMIN_ID)
 # Gemini и DeepSeek говорят на формате OpenAI, поэтому используют один клиент
+if GEMINI_API_KEY or DEEPSEEK_API_KEY:
+    import openai
+    from openai import AsyncOpenAI
+else:
+    import anthropic
+    from anthropic import AsyncAnthropic
+
 if GEMINI_API_KEY:
     # Повторы внутри одной модели короткие: при перегрузке быстрее перейти к другой модели
     openai_client = AsyncOpenAI(api_key=GEMINI_API_KEY, max_retries=1,
@@ -484,6 +487,7 @@ async def deliver_check(jid,key,data):
 
 async def check_loop():
     check_wakeup.set()  # recover waiting checks after restarts
+    delay=12
     while True:
         await check_wakeup.wait()
         check_wakeup.clear()
@@ -495,7 +499,8 @@ async def check_loop():
                 await deliver_check(jid,key,data)
             except Exception as exc:
                 logging.warning("Customer check reply failed (%s)",type(exc).__name__)
-        await asyncio.sleep(12)
+        await asyncio.sleep(delay if found is None else 12)
+        delay=min(600,delay*2) if found is None else 12
 
 
 async def entry_role(message,owner,is_owner,text):
