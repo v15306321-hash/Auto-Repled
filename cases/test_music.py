@@ -15,7 +15,7 @@ class MusicTests(unittest.TestCase):
             for first in ("coffee", "fitness"):
                 a = music.groove(day, first, [])
                 b = music.groove(day, "auto", [first])
-                self.assertEqual({music.BEATS[a], music.BEATS[b]}, {96, 120})
+                self.assertEqual({music.BEATS[a], music.BEATS[b]}, {120, 144})
 
     def test_exact_score_length_and_repeatability(self):
         with tempfile.TemporaryDirectory() as folder:

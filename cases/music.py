@@ -9,7 +9,7 @@ import imageio_ffmpeg
 import numpy as np
 
 RATE = 48000
-BEATS = {"pulse": 120, "pocket": 96, "step": 120}
+BEATS = {"drift": 120, "rush": 144}
 # Scale degrees in natural minor. Each phrase starts on the tonic.
 CHANGES = ((0, -2, -3, -2), (0, 2, -3, -1), (0, -3, -2, -2),
            (0, -2, 0, -1), (0, -1, -3, -2), (0, 0, -2, -1))
@@ -19,11 +19,10 @@ SCALE = (0, 2, 3, 5, 7, 8, 10)
 def groove(day, niche, earlier):
     # Alternate the tempo between the two slots even on a resumed run.
     n = date.fromisoformat(day).toordinal()
-    mellow = (n % 3 != 0 if niche in ("clinic", "home", "coffee", "bakery", "hotel")
-              else n % 4 == 0)
     if earlier:
-        mellow = groove(day, earlier[0], ()) != "pocket"
-    return "pocket" if mellow else ("pulse", "step")[n % 2]
+        return "drift" if groove(day, earlier[0], ()) == "rush" else "rush"
+    atmospheric = niche in ("clinic", "home", "coffee", "bakery", "hotel", "travel", "beauty")
+    return "rush" if atmospheric != (n % 4 == 0) else "drift"
 
 
 def drums(style):
@@ -40,12 +39,11 @@ def score(path, seconds, host, day, niche, earlier):
     style = groove(day, niche, earlier)
     rng = random.Random(f"{day}/{niche}/{host}")
     beat = 60 / BEATS[style]
-    tonic = rng.randint(33, 40)
+    tonic = rng.randint(34, 39)
     changes = rng.choice(CHANGES)
-    swing = rng.uniform(0.04, 0.085)
+    swing = rng.uniform(0.01, 0.04)
     color = rng.uniform(0.4, 1.6)
-    # Rotate the lead timbre independently of the drum sound.
-    voice = (date.fromisoformat(day).toordinal() + 2 * len(earlier)) % 5
+    wide = style == "rush"
     length = round(seconds * RATE)
     backing = np.zeros((length, 2), np.float32)
     keys = np.zeros_like(backing)
@@ -60,33 +58,35 @@ def score(path, seconds, host, day, niche, earlier):
         midi = tonic + SCALE[degree % 7] + 12 * (octaves + degree // 7)
         phase = 2 * np.pi * 440 * 2 ** ((midi - 69) / 12) * t
         if kind == "bass":
-            sound = np.tanh(1.55 * np.sin(phase) + .4 * np.sin(2 * phase))
-            sound *= np.exp(-1.7 * t)
-            attack = .009
+            phase += 2.2 * (1 - np.exp(-36*t))
+            sound = np.tanh((2 + color) * np.sin(phase) + .62 * np.sin(2*phase))
+            sound *= np.exp(-.85*t)
+            attack = .012
         elif kind == "chord":
-            sound = (np.sin(phase) + .6 * np.sin(phase * 1.003) +
-                     .2 * np.sin(phase * 2)) * np.exp(-2.1 * t)
-            attack = .025
+            sound = sum(np.sin(k*phase*(1+.004*pan))/k for k in range(1, 6))
+            sound += .6*np.sin(phase*.994)
+            sound *= np.exp(-.55*t)
+            attack = .075
+        elif wide:
+            # Two slightly detuned sets of harmonics with a soft attack.
+            sound = sum((np.sin(k*phase) + np.sin(k*phase*1.007)) *
+                        np.exp(-.52*k*t) / k for k in range(1, 9))
+            sound = np.tanh(sound * color)
+            attack = .029
         else:
-            attack = .004
-            if voice in (0, 3):  # dark detuned synth, a short octave underneath
-                sound = .58 * (np.sin(phase) + np.sin(.994 * phase)) + .55 * np.sin(.5 * phase)
-                sound = np.tanh(1.55 * sound) * np.exp(-4*t)
-                attack = .012
-            elif voice in (1, 4):  # muted picked string
-                phase += .32 * (1 - np.exp(-55*t))
-                sound = sum(np.sin(k*phase) * np.exp(-k*3.5*t) / k for k in range(1, 7))
-                sound += .46 * np.sin(.5*phase) * np.exp(-7*t)
-            else:  # electric keys
-                mod = color * np.exp(-15*t) * np.sin(phase)
-                sound = (np.sin(phase + mod) + .32 * np.sin(phase * 1.004)) * np.exp(-5*t)
+            # Sliding octave, with the bright edge fading before the sub.
+            phase += color * 4 * (1 - np.exp(-14*t))
+            sound = np.sin(phase) + .8*np.sin(phase*.5)
+            sound += np.sin(2*phase + 2*np.sin(phase)) * np.exp(-9*t)
+            sound = np.tanh(sound*2) * np.exp(-2*t)
+            attack = .009
         sound *= level * (1 - np.exp(-t / attack)) * np.clip((sustain + release - t) / release, 0, 1)**2
         bus = backing if kind == "bass" else keys
         bus[start:start+len(t)] += sound[:, None] * np.array([1-pan, 1+pan])
 
     loop = drums(style)
     # Short question and response. Keep an identifiable phrase inside each film.
-    pattern = sorted(rng.sample([0, 2, 3, 5, 6, 7, 9, 10, 12, 14], rng.randint(4, 6)))
+    pattern = sorted(rng.sample([0, 3, 6, 8, 10, 12, 14], rng.randint(3, 4)))
     motifs = []
     for _ in range(2):
         degree = rng.choice([2, 4, 6])
@@ -95,7 +95,7 @@ def score(path, seconds, host, day, niche, earlier):
             degree = rng.choice([x for x in (0, 2, 3, 4, 6, 7, 8) if 0 < abs(x-degree) <= 4])
             phrase.append((step, degree, rng.uniform(.75, 1.0)))
         motifs.append(phrase)
-    bass = rng.choice([(0, 3, 6, 10, 14), (0, 6, 9, 12), (0, 2, 7, 10, 15)])
+    bass = rng.choice([(0, 6, 10, 14), (0, 6, 9, 12)]) if wide else (0, 3, 6, 10, 12)
     for bar, start in enumerate(range(0, length, len(loop)//2)):
         pos = bar * 4
         section = bar % 8
@@ -115,9 +115,9 @@ def score(path, seconds, host, day, niche, earlier):
         for step in bass[:1] if drop else bass:
             degree = root + (4 if step >= 12 and bar % 2 else 0)
             note(pos + step/4 + .04, degree, int(tonic + SCALE[degree % 7] +
-                 12 * (degree // 7) < 29), .44 if step else .70, .19, "bass")
+                 12 * (degree // 7) < 29), .55 if step else .72, .205, "bass")
         for i, degree in enumerate((2, 4, 6, 8)):
-            note(pos + .05 + .013*i, root + degree, 1, 1.8, .036, "chord", (i-1.5)*.28)
+            note(pos + .05 + .013*i, root + degree, 1, 3.3, .038 if wide else .019, "chord", (i-1.5)*.28)
         if section != 6:
             for step, degree, velocity in motifs[bar % 2]:
                 if drop and step >= 8:
@@ -127,9 +127,12 @@ def score(path, seconds, host, day, niche, earlier):
                 if bar // 8 % 2 and step == pattern[0]:
                     degree = 4 if degree != 4 else 2
                 note(pos + step/4 + (swing if step%2 else 0), root+degree, 2,
-                     .52, .096*velocity, "lead", rng.uniform(-.14, .14))
+                     1.12 if wide else .79, .118*velocity, "lead", rng.uniform(-.14, .14))
 
-    for delay, gain in ((.75, .21), (1.5, .09)):
+    # Duck the synth layers on each downbeat.
+    pulse = (1 - .62*np.exp(-np.arange(round(RATE*beat))/(RATE*.105))).astype(np.float32)
+    keys *= np.resize(pulse, length)[:, None]
+    for delay, gain in ((.75, .29), (1.5, .15), (2.25, .08)):
         shift = round(beat*delay*RATE)
         backing[shift:] += gain * keys[:-shift, ::-1]
     backing += keys
