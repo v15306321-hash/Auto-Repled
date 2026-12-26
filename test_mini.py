@@ -50,6 +50,13 @@ class TestMini(AioHTTPTestCase):
     async def post(self, uid, action, **data):
         return await self.client.post("/mini/api", headers=signed(uid), json=dict(action=action, **data))
 
+    async def test_private_operations(self):
+        with patch("operations.request",return_value={"ok":True}) as request:
+            for action in ("report","ledger","cash","delete","clients","status","quota"):
+                self.assertEqual((await self.post(42,"operations",op=action)).status,403)
+            request.assert_not_called()
+            self.assertEqual((await self.post(OWNER,"operations",op="report")).status,200)
+
     async def test_chat_menu(self):
         bot = AsyncMock()
         base = "https://example.org"

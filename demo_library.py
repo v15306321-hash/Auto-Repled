@@ -18,6 +18,7 @@ def load(niche):
         """, (VERSION, niche), binary=True).fetchall()
     if [row[0] for row in rows] != [1,2,3] or len({r[2] for r in rows}) != 3:
         raise ValueError("No complete set")
+    cloud_store.quota.record("video",sum(len(row[3]) for row in rows))
     files = []
     for pos, name, digest, data in rows:
         if len(data) > 8000000 or data[4:8] != b"ftyp" or sha256(data).hexdigest()!=digest:

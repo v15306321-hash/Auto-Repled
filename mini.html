@@ -354,7 +354,7 @@ function show(view){
  clearTimeout(timer);
  if(view==='results'||view==='find')refresh();
  if(view==='orders')updatePanel(days);
- if(view==='mailing')loadMail(mailRange);
+ if(view==='mailing')loadOps();
 }
 function choose(n){
  limit=String(n);$('topicCount').value=limit;
@@ -452,7 +452,16 @@ function manage(parent,symbol,title,desc,key){
  card($(parent),symbol,title,desc,e=>submit(e.currentTarget,'manage',{screen:key}));
 }
 let days='1';
-let mailSeq=0, mailRange='1';
+let mailSeq=0, mailRange='1',opsModule;
+async function loadOps(){
+ try{
+  opsModule??=await import('/mini/assets/operations.js?v=2');
+  await opsModule.mount({api,el,$,legacy:()=>loadMail(mailRange)});
+ }catch(error){
+  $('opContent').textContent='Не удалось открыть статистику. Попробуйте обновить.';
+  $('opLegacy').hidden=false;loadMail(mailRange);
+ }
+}
 async function loadMail(range){
  const seq=++mailSeq, box=$('mailData');
  mailRange=range;
@@ -540,7 +549,7 @@ async function updatePanel(d){
 }
 function setupAdmin(){
  state=data.state;
- $('mailReload').onclick=()=>loadMail(mailRange);
+ $('mailReload').onclick=()=>loadOps();
  for(const [d,t] of [['1','Сегодня'],['7','7 дней'],['30','30 дней'],['0','Всё время']]){
   const b=el('button',$('periods'),'',t);b.dataset.days=d;b.onclick=()=>updatePanel(d);
   const mb=el('button',$('mailPeriods'),'',d==='0'?'Всё время':t);mb.dataset.days=d;mb.onclick=()=>loadMail(d);

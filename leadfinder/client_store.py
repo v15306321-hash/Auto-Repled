@@ -8,9 +8,10 @@ import tempfile
 import uuid
 from pathlib import Path
 try:
-    from . import cloud_store as cloud
+    from . import cloud_store as cloud, metrics
 except ImportError:  # copied into the standalone worker directory
     import cloud_store as cloud
+    import metrics
 
 
 def enabled():
@@ -51,6 +52,7 @@ def append(owner,chat,event,role,content,origin,read=False):
 def transcript(db,key):
     records = []
     for event,body in db.execute("SELECT event_key,body FROM public.ad_dialog WHERE customer=%s ORDER BY seq",(key,)):
+        cloud.quota.record("reads",len(body)*2,buffered=True)
         item = unpack(key,event,body)
         records.append(dict(role=item["role"],content=item["content"]))
     return records
@@ -67,10 +69,16 @@ def save(owner,chat,profile):
         db.execute("""INSERT INTO public.ad_customer(customer,profile) VALUES(%s,%s)
             ON CONFLICT(customer) DO UPDATE SET profile=excluded.profile,updated_at=now()""",
             (key,pack(key,"profile",profile)))
+        if profile.get("qualified") or profile.get("shown"):
+            metrics.signal(db,key,"interested")
+        if profile.get("shown"):
+            metrics.signal(db,key,"offered")
+        if profile.get("stop_reason")=="stop":
+            metrics.signal(db,key,"refusal")
 
 
 def wakefile():
-    return Path(tempfile.gettempdir()) / ("avenue-check-"+os.environ["LF_ID"])
+    return Path(os.getenv("LF_RUNTIME") or tempfile.gettempdir()) / ("avenue-check-"+os.environ["LF_ID"])
 
 
 def enqueue(data):
@@ -105,6 +113,7 @@ def update(jid,key,data,status,delay=0):
     with cloud.connect() as db:
         db.execute("""UPDATE public.ad_check SET payload=%s,status=%s,due=now()+%s*interval '1 second'
                  WHERE id=%s AND status='checking'""",(pack(key,str(jid),data),status,delay,jid))
+    wakefile().with_suffix(".changed").touch()
 
 
 def current(jid):
@@ -118,18 +127,21 @@ def results():
         # Never report a timeout if the check could not even start.
         db.execute("""UPDATE public.ad_check SET status='ready' WHERE status='new'
             AND created<now()-interval '4 minutes'""")
-        rows = db.execute("""SELECT id,customer,payload,status,cancelled,due<=now(),
+        rows = db.execute("""SELECT id,customer,payload,status,cancelled,extract(epoch from due-now()),
             created<now()-interval '45 minutes' FROM public.ad_check WHERE status<>'done'""").fetchall()
-        ready = []
-        for jid,key,body,status,cancelled,is_due,expired in rows:
+        ready,waits = [],[]
+        for jid,key,body,status,cancelled,seconds,expired in rows:
             if status=="ready":
                 if cancelled or expired:
                     db.execute("UPDATE public.ad_check SET status='done' WHERE id=%s",(jid,))
                 else:
                     ready.append((jid,key,unpack(key,str(jid),body)))
-            elif is_due:
+            elif seconds<=0:
                 wakefile().touch()
-        return bool(rows),ready
+                waits.append(120)
+            else:
+                waits.append(float(seconds)+1)
+        return min(waits,default=None),ready
 
 
 def claim_delivery(jid):
@@ -163,7 +175,8 @@ def register(owner,chat,slot,confirmed=False,mid=None):
         db.execute("""INSERT INTO public.ad_control(customer,slot,confirmed,greeting_id) VALUES(%s,%s,%s,%s)
             ON CONFLICT(customer) DO UPDATE SET confirmed=ad_control.confirmed OR excluded.confirmed,
             greeting_id=coalesce(ad_control.greeting_id,excluded.greeting_id)""",
-            (key,pack(key,"slot",{"at":slot["at"],"text":slot["text"]}),confirmed,mid))
+            (key,pack(key,"slot",slot),confirmed,mid))
+        metrics.contact(db,key,slot,confirmed,chat)
 
 
 def access(owner,chat,outgoing,mid,text,when):
@@ -174,10 +187,18 @@ def access(owner,chat,outgoing,mid,text,when):
         if not row or row[2] or row[3]:
             return "skip"
         slot,ok,_,_,greeting,reminder,pending=row
+        cloud.quota.marker("dirty","1")
         if not outgoing:
+            if ok:
+                metrics.incoming(db,key,text,when,mid)
+                refused=db.execute("SELECT stage='refused' FROM lf_contact WHERE customer=%s",(key,)).fetchone()
+                if refused and refused[0]:
+                    db.execute("UPDATE ad_check SET cancelled=true WHERE customer=%s AND status<>'done'",(key,))
+                    return "skip"
             return "client" if ok else "skip"
         if mid==greeting or (greeting is None and matches(unpack(key,"slot",slot),text,when)):
             db.execute("UPDATE public.ad_control SET confirmed=true,greeting_id=%s WHERE customer=%s",(mid,key))
+            metrics.contact(db,key,unpack(key,"slot",slot),True,chat)
             return "greeting"
         if mid==reminder or (pending and abs((when-pending).total_seconds())<120 and text==REMINDER):
             return "reminder"
@@ -198,25 +219,36 @@ def controls():
     with cloud.connect() as db:
         return {k:dict(manual=manual,closed=closed,blocked=blocked,greeting=greeting,reminder=rid,at=at,
                        qualified=bool(profile and unpack(k,"profile",profile).get("qualified")),
-                       stopped=bool(profile and unpack(k,"profile",profile).get("stopped")))
-                for k,manual,closed,blocked,greeting,rid,at,profile in db.execute("""
-                 SELECT customer,manual,closed,blocked,greeting_id,reminder_id,reminder_at,profile
-                 FROM public.ad_control LEFT JOIN public.ad_customer USING(customer)""")}
+                       stopped=refused or bool(profile and unpack(k,"profile",profile).get("stopped")),refused=refused)
+                for k,manual,closed,blocked,greeting,rid,at,profile,refused in db.execute("""
+                 SELECT customer,manual,closed,blocked,greeting_id,reminder_id,reminder_at,profile,coalesce(stage='refused',false)
+                 FROM public.ad_control LEFT JOIN public.ad_customer USING(customer) LEFT JOIN lf_contact USING(customer)""")}
 
 
 def permitted(key):
     with cloud.connect() as db:
         return bool(db.execute("""SELECT 1 FROM public.ad_control
-            WHERE customer=%s AND confirmed AND NOT manual AND NOT closed""",(key,)).fetchone())
+            WHERE customer=%s AND confirmed AND NOT manual AND NOT closed
+            AND NOT EXISTS(SELECT 1 FROM lf_contact c WHERE c.customer=ad_control.customer AND c.stage='refused')""",(key,)).fetchone())
 
 
 def reserve_reminder(key):
     with cloud.connect() as db:
         return bool(db.execute("""UPDATE public.ad_control SET reminder_pending=now() WHERE customer=%s
            AND confirmed AND NOT manual AND NOT closed AND NOT blocked AND reminder_id IS NULL
-           AND reminder_pending IS NULL RETURNING customer""",(key,)).fetchone())
+           AND reminder_pending IS NULL
+           AND NOT EXISTS(SELECT FROM lf_contact c WHERE c.customer=ad_control.customer AND c.stage IN ('paid','refused'))
+           AND NOT EXISTS(SELECT FROM lf_cash f WHERE f.customer=ad_control.customer AND f.kind='income')
+           RETURNING customer""",(key,)).fetchone())
 
 
 def reminded(key,mid,at):
     with cloud.connect() as db:
         db.execute("""UPDATE public.ad_control SET reminder_id=%s,reminder_at=%s WHERE customer=%s""",(mid,at,key))
+
+
+def folder_signals(rows):
+    if rows:
+        with cloud.connect() as db:
+            for key,kind,at in rows:
+                metrics.signal(db,key,kind,at)

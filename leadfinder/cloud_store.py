@@ -11,6 +11,10 @@ from itertools import islice
 from pathlib import Path
 from contextlib import closing
 
+if __package__:
+    from . import quota
+else:
+    import quota
 import certifi
 import psycopg
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -29,9 +33,23 @@ CREATE TABLE IF NOT EXISTS lf_blob (
   PRIMARY KEY(snapshot,name));
 """
 
+class Guarded(psycopg.Connection):
+    def __exit__(self,kind,value,tb):
+        if isinstance(value,psycopg.Error):
+            quota.observe_error(value)
+        return super().__exit__(kind,value,tb)
+
+
 def connect():
-    return psycopg.connect(os.environ["LF_DB"], sslmode="verify-full",
-        sslrootcert=certifi.where(),connect_timeout=15,application_name="leadfinder")
+    quota.require_available()
+    try:
+        conn=Guarded.connect(os.environ["LF_DB"], sslmode="verify-full",
+            sslrootcert=certifi.where(),connect_timeout=15,application_name="leadfinder")
+    except psycopg.Error as exc:
+        quota.observe_error(exc)
+        raise
+    quota.connection()
+    return conn
 
 def valid(name):
     return bool(re.fullmatch(r"[A-Za-z0-9_.-]+\.(?:json|txt|session)",name))
@@ -46,19 +64,22 @@ def seal(sid,name,payload):
 def unpack(sid,name,body):
     return cipher().decrypt(body[:12],body[12:],f"{sid}/{name}".encode())
 
+def index_path(path):
+    return path.with_suffix(".blocks") if path.name=="state.json" else path.with_name(path.name+".blocks")
+
 def save_index(path,sid,checksum,blocks):
     # Local hint only. Never required for restore, never trusted across versions.
     try:
         raw=json.dumps([checksum,blocks]).encode()
-        path.with_suffix(".blocks").write_bytes(seal(sid,"state-index",raw))
+        index_path(path).write_bytes(seal(sid,"blocks:"+path.name,raw))
     except OSError:
         pass
 
 def previous_blocks(path,sid,checksum):
     from cryptography.exceptions import InvalidTag
     try:
-        raw=path.with_suffix(".blocks").read_bytes()
-        old,blocks=json.loads(unpack(sid,"state-index",raw))
+        raw=index_path(path).read_bytes()
+        old,blocks=json.loads(unpack(sid,"blocks:"+path.name,raw))
         if old==checksum:
             return blocks
     except (OSError,ValueError,InvalidTag):
@@ -67,7 +88,7 @@ def previous_blocks(path,sid,checksum):
 
 def put(db,sid,path,*,state_hash=None):
     name=path.name
-    incremental=name=="state.json" and state_hash is not None
+    incremental=state_hash is not None and name!="autopilot.json"
     previous=previous_blocks(path,sid,state_hash) if incremental else []
     blocks=[]
     if not previous:
@@ -76,7 +97,8 @@ def put(db,sid,path,*,state_hash=None):
         def parts():
             i=0
             while True:
-                block=f.readline(1048576) if incremental else f.read(1048576)
+                block=(f.readline(1048576) if incremental and name=="state.json"
+                       else f.read(32768 if incremental else 1048576))
                 if not block and i:
                     break
                 key=f"{name}:{i:06d}"
@@ -87,6 +109,7 @@ def put(db,sid,path,*,state_hash=None):
                 i+=1
         rows=parts()
         while batch:=list(islice(rows,8)):
+            quota.record("upload",sum(len(row[2])+96 for row in batch))
             cursor.executemany("""INSERT INTO lf_blob VALUES(%s,%s,%s)
                 ON CONFLICT(snapshot,name) DO UPDATE SET body=excluded.body""",batch)
     if len(previous)>len(blocks):
@@ -136,43 +159,60 @@ def stage(root):
     print("Verified",sid)
     return sid
 
-def restore(sid,root,*,index=False):
+def restore(sid,root,*,index=False,cache=None):
     root.mkdir(parents=True,exist_ok=True)
     if any(root.iterdir()):
         raise RuntimeError("Refusing to overwrite existing data")
     with connect() as db:
         raw=db.execute("SELECT manifest FROM lf_snapshot WHERE id=%s FOR SHARE",(sid,)).fetchone()[0]
         manifest=json.loads(unpack(sid,"manifest",raw))
-        blocks=[]
+        if cache is not None:
+            # Only trust content matching the authenticated, locked database manifest.
+            for name in list(manifest):
+                if not valid(name):
+                    raise ValueError("Unsafe path")
+                local=cache/name
+                if local.is_file() and not local.is_symlink() and digest(local)==manifest[name]:
+                    os.link(local,root/name)
+                    previous=index_path(local)
+                    if previous.is_file() and not previous.is_symlink():
+                        os.link(previous,index_path(root/name))
+                    manifest.pop(name)
+        blocks={}
         with db.cursor(name="restore_files",binary=True) as cur:
-            cur.itersize=4
-            cur.execute("SELECT name,body FROM lf_blob WHERE snapshot=%s ORDER BY name",(sid,))
+            cur.itersize=16
+            if manifest:
+                cur.execute("""SELECT name,body FROM lf_blob WHERE snapshot=%s AND
+                    split_part(name,':',1)=ANY(%s) ORDER BY name""",(sid,list(manifest)))
             order={}
-            for key,body in cur:
+            for key,body in cur if manifest else ():
+                quota.record("snapshot",len(body)+64,buffered=True)
                 name,number=key.rsplit(":",1)
                 if not valid(name) or name not in manifest or int(number)!=order.get(name,0):
                     raise ValueError("Unexpected file or block")
                 block=zlib.decompress(unpack(sid,key,body))
-                if index and name=="state.json":
-                    blocks.append(hashlib.sha256(block).hexdigest())
+                if index:
+                    blocks.setdefault(name,[]).append(hashlib.sha256(block).hexdigest())
                 with (root/name).open("ab" if name in order else "xb") as f:
                     f.write(block)
                 order[name]=int(number)+1
-        state_hash=manifest.get("state.json")
+        quota.flush()
+        sums=manifest.copy()
         for name in order:
             if digest(root/name)!=manifest.pop(name):
                 raise ValueError("Corrupt data")
         if manifest:
             raise ValueError("Missing data")
     validate(root)
-    if index and state_hash:
-        save_index(root/"state.json",sid,state_hash,blocks)
+    for name,parts in blocks.items():
+        save_index(root/name,sid,sums[name],parts)
 
 def active(db,sid,epoch):
     row=db.execute("SELECT manifest FROM lf_snapshot WHERE id=%s AND active AND epoch=%s FOR UPDATE",
                    (sid,epoch)).fetchone()
     if not row:
         raise RuntimeError("Cloud generation inactive")
+    quota.record("reads",len(row[0])*2)
     return json.loads(unpack(sid,"manifest",row[0]))
 
 def identity():
@@ -229,8 +269,19 @@ if __name__=="__main__":
             for src in ROOT.parent.glob("*.py"):
                 shutil.copyfile(src,work/src.name)
             if mode=="live":
+                quota.admit()
                 claim(sid)
-            restore(sid,work/"data",index=mode=="live")
+            cache=Path(os.environ["LF_CACHE"]) if mode=="live" and os.getenv("LF_CACHE") else None
+            restore(sid,work/"data",index=mode=="live",cache=cache)
+            if cache:
+                # Parent owns the scratch directory. Keep only the validated workspace.
+                old=cache.resolve() if cache.is_symlink() else None
+                marker=cache.with_suffix(".new")
+                marker.unlink(missing_ok=True)
+                marker.symlink_to(work/"data",target_is_directory=True)
+                marker.replace(cache)
+                if old and old.parent.parent==work.parent and old.name=="data" and old.parent.name.startswith("lf-") and old.parent!=work:
+                    shutil.rmtree(old.parent)
             print("LF restore verified",sid,flush=True)
             if mode=="verify":
                 subprocess.run([sys.executable,"autopilot.py","--dry-run"],cwd=work,check=True)

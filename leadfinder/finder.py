@@ -154,7 +154,16 @@ def make_client(session: str = "leadfinder") -> TelegramClient:
     if not api_id or not api_hash:
         sys.exit("Заполните TG_API_ID и TG_API_HASH в файле leadfinder/.env (см. README).")
     DATA.mkdir(parents=True, exist_ok=True)
-    return TelegramClient(str(DATA / session), int(api_id), api_hash, flood_sleep_threshold=90)
+    opts={}
+    if os.getenv("LF_RUNTIME"):
+        from telethon.network.connection import ConnectionTcpFull
+        import quota
+        class Metered(ConnectionTcpFull):
+            async def send(self,data):
+                await super().send(data)
+                quota.record("telegram",len(data)+12,buffered=True)
+        opts["connection"]=Metered
+    return TelegramClient(str(DATA / session), int(api_id), api_hash, flood_sleep_threshold=90,**opts)
 
 
 def load_env() -> None:

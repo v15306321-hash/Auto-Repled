@@ -265,6 +265,15 @@ def register(app, search, token, order, dashboard, public, open_screen, user_lan
                     raise ValueError("Переоткройте Mini App, чтобы выбрать дату поиска.")
                 result = await search.priority(action,city=body.get("city"),niche=body.get("niche"),
                                                limit=body.get("limit"),date=body.get("day"))
+            elif action == "operations":
+                import operations
+                try:
+                    result=await asyncio.to_thread(operations.request,body)
+                except ValueError:
+                    raise
+                except Exception as exc:
+                    logging.warning("Operations unavailable: %s",type(exc).__name__)
+                    return web.json_response(dict(error="Нет доступа к данным. Проверьте подключение к Neon."),status=503)
             elif action == "mailing":
                 import mailing_panel
                 if body.get("days") not in ("1", "7", "30", "0"):

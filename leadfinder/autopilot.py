@@ -302,6 +302,11 @@ class Autopilot:
     def tick(self) -> str:
         """Один круг: что-то одно делает и возвращает, что именно (для журнала и тестов)."""
         now = self.clock()
+        if os.getenv("LF_RUNTIME"):
+            import quota
+            if quota.paused():
+                self.organizer.stop()
+                return "budget"
         if self.state.start_day(now.date().isoformat()):
             log.info("Новый день %s: начинаю с поиска", self.state.day)
         self.notifier.flush()
@@ -422,7 +427,12 @@ def run_forever(dry_run: bool = False) -> None:
 
     def runner(cmd: list[str], timeout: float, log_path: Path) -> tuple[int, str]:
         os.environ["LF_SEARCH_DAY"] = state.day
-        return run_command(cmd, timeout, log_path, stop=paused.exists)
+        def stop():
+            if os.getenv("LF_RUNTIME") and cmd[0]=="finder.py":
+                import quota
+                return paused.exists() or quota.paused()
+            return paused.exists()
+        return run_command(cmd, timeout, log_path, stop=stop)
 
     pilot = Autopilot(state, organizer, Notifier(DATA / "autopilot_pending.json"), runner,
                       busy=external_running)

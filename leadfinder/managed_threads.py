@@ -25,6 +25,8 @@ def validate(rows,record,control):
 
 
 def classify(rows,control):
+    if control.get("refused"):
+        return "Не лиды"
     replies=[m.message or "" for m in rows if not m.out]
     if (replies and NO.search(replies[-1])) or (control.get("stopped") and not control.get("qualified")):
         return "Не лиды"

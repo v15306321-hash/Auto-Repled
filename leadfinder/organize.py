@@ -102,7 +102,7 @@ async def apply_folders(client, wanted: dict[str, list], clients: list) -> None:
 async def organize(account: str, apply: bool) -> None:
     st = outreach.OutreachState(finder.DATA / "outreach.json").load()
     now = datetime.now(rules.TASHKENT)
-    mine = [r for r in st.sent.values() if (r.get("account") or "leadfinder") == account
+    mine = [dict(r,id=ident) for ident,r in st.sent.items() if (r.get("account") or "leadfinder") == account
             and datetime.fromisoformat(r["at"]) <= now]
     if not mine:
         log.info("%s: клиентов пока нет", account)
@@ -132,6 +132,7 @@ async def organize(account: str, apply: bool) -> None:
                 dialogs["+"+e.phone]=d
         wanted={"Лиды":[],"Не лиды":[]}
         clients=[]
+        signals=[]
         seen=set()
         can_remind=True
         for index,r in enumerate(mine):
@@ -162,10 +163,19 @@ async def organize(account: str, apply: bool) -> None:
                         can_remind=False
                 peer=await client.get_input_entity(d.entity)
                 clients.append(peer)
-                wanted[threads.classify(rows,ctl)].append(peer)
+                folder=threads.classify(rows,ctl)
+                wanted[folder].append(peer)
+                incoming=[m for m in rows if not m.out]
+                if incoming:
+                    signals.append((key,"reply",incoming[0].date))
+                    if folder=="Лиды":
+                        signals.append((key,"interested",incoming[-1].date))
+                    elif threads.NO.fullmatch((incoming[-1].message or "").strip(" .!,")):
+                        signals.append((key,"refusal",incoming[-1].date))
             except (asyncio.TimeoutError,ValueError):
                 continue
         if apply and clients:
+            await asyncio.to_thread(store.folder_signals,signals)
             await apply_folders(client,wanted,clients)
         print("LF organized",account,len(wanted["Лиды"]),len(wanted["Не лиды"]),flush=True)
     finally:
@@ -179,6 +189,16 @@ async def run(args) -> None:
         import bot_check
         print("LF customer check worker ready",flush=True)
     while True:
+        if checks:
+            import quota,client_store
+            key=datetime.now(rules.TASHKENT)
+            slot=f"{key.date()}-{key.hour//6}"
+            if quota.marker("folders")==slot and not quota.marker("dirty"):
+                await bot_check.tick()
+                await asyncio.sleep(10)
+                continue
+            quota.marker("folders",slot)
+            quota.marker("dirty","")
         from cloud_guard import guard
         guard()
         failures = []

@@ -62,11 +62,22 @@ def write(state,path):
         json.dump(sorted(state.queries_done),f,ensure_ascii=False)
         # Keep daily progress and each group of candidates in independent blocks.
         f.write(',"candidates":{\n')
-        for index,(key,row) in enumerate(state.candidates.items()):
-            if index:
-                f.write(",\n" if index%8==0 else ",")
-            f.write(json.dumps(key)+":")
-            record=row.materialize() if isinstance(row,Candidate) else row
-            f.write(json.dumps(record,ensure_ascii=False))
+        # Large files have fixed hash buckets. Removing an item must not shift
+        # the remaining encrypted blocks. JSON whitespace represents empty buckets.
+        groups = [[] for _ in range(4096 if len(state.candidates)>128 else 1)]
+        for key in state.candidates:
+            groups[zlib.crc32(key.encode())%len(groups)].append(key)
+        first=True
+        for number,keys in enumerate(groups):
+            if number:
+                f.write("\n")
+            for i,key in enumerate(sorted(keys) if len(groups)>1 else keys):
+                if not first:
+                    f.write(",\n" if len(groups)==1 and i%8==0 else ",")
+                first=False
+                row=state.candidates[key]
+                f.write(json.dumps(key)+":")
+                record=row.materialize() if isinstance(row,Candidate) else row
+                f.write(json.dumps(record,ensure_ascii=False))
         f.write("}}")
 

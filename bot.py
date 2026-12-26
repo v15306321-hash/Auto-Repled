@@ -486,21 +486,29 @@ async def deliver_check(jid,key,data):
 
 
 async def check_loop():
-    check_wakeup.set()  # recover waiting checks after restarts
-    delay=12
+    retry=30
     while True:
-        await check_wakeup.wait()
         check_wakeup.clear()
+        changed=store.wakefile().with_suffix(".changed")
+        changed.unlink(missing_ok=True)
         found=await store.safe(store.results)
-        if found is None or found[0]:
-            check_wakeup.set()
+        wait=found[0] if found else retry
+        retry=30 if found else min(600,retry*2)
         for jid,key,data in found[1] if found else []:
             try:
                 await deliver_check(jid,key,data)
             except Exception as exc:
                 logging.warning("Customer check reply failed (%s)",type(exc).__name__)
-        await asyncio.sleep(delay if found is None else 12)
-        delay=min(600,delay*2) if found is None else 12
+        if wait is None:
+            await check_wakeup.wait()
+        else:
+            deadline=time.monotonic()+max(1,wait)
+            while not changed.exists() and time.monotonic()<deadline:
+                try:
+                    await asyncio.wait_for(check_wakeup.wait(),min(5,deadline-time.monotonic()))
+                    break
+                except asyncio.TimeoutError:
+                    pass
 
 
 async def entry_role(message,owner,is_owner,text):
@@ -1329,7 +1337,7 @@ async def hand_off(conn_id: str, chat_id: int, reason="design") -> None:
     memory["handed_off"] = (memory["handed_off"] + [chat_id])[-500:]
     if reason != "stop":
         bump("handoffs", chat_id)
-    await persist_profile(conn_id,chat_id,dict(state,stopped=True,qualified=reason in ("handoff","estimate","design")))
+    await persist_profile(conn_id,chat_id,dict(state,stopped=True,stop_reason=reason,qualified=reason in ("handoff","estimate","design")))
     mark_dirty()
     await save_memory()
     if reason == "stop":
@@ -2522,7 +2530,15 @@ async def memory_loop():
             if ADMIN_ID and now.hour >= REPORT_HOUR and memory["report_day"] != today():
                 audit = ""
                 try:
-                    audit = await asyncio.wait_for(daily_audit(), 30)
+                    if store.enabled():
+                        import operations
+                        audit=await asyncio.to_thread(operations.evening)
+                        if audit is None:
+                            memory["report_day"]=today()
+                            mark_dirty()
+                            continue
+                    else:
+                        audit = await asyncio.wait_for(daily_audit(), 30)
                 except Exception as exc:
                     logging.warning("Нет данных рассылки (%s)", type(exc).__name__)
                 memory["report_day"] = today()
@@ -2561,10 +2577,26 @@ async def on_shutdown():
         await save_memory()
 
 
+async def budget_notice(key,text):
+    if not ADMIN_ID or key in memory.get("notices",[]):
+        return
+    from leadfinder import quota
+    await bot.send_message(ADMIN_ID,text)
+    memory["notices"]=(memory.get("notices",[])+[key])[-50:]
+    memory["quota_until"]=quota.marker("until")
+    mark_dirty()
+    await save_memory()
+
+
 async def on_startup():
     global check_task
     await load_memory()
     if store.enabled():
+        import cloud_supervisor
+        from leadfinder import quota
+        if memory.get("quota_until"):
+            quota.marker("until",memory["quota_until"])
+        asyncio.create_task(cloud_supervisor.watch(budget_notice))
         check_task=asyncio.create_task(check_loop())
     if not memory.get("client_since"):
         memory["client_since"] = datetime.now(TASHKENT).strftime("%d.%m.%Y %H:%M")

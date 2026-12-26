@@ -23,6 +23,7 @@ def read_snapshot():
         buffers = {k: bytearray() for k in FILES if k in manifest}
         for key, body in db.execute("""SELECT name,body FROM lf_blob WHERE snapshot=%s
                 AND split_part(name,':',1)=ANY(%s) ORDER BY name""", (sid, list(FILES))):
+            store.quota.record("reports",len(body)*2)
             buffers[key.split(":")[0]].extend(zlib.decompress(store.unpack(sid, key, body)))
         for name, buf in buffers.items():
             if hashlib.sha256(buf).hexdigest() != manifest[name]:

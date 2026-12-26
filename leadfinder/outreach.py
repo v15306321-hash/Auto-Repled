@@ -206,7 +206,7 @@ def make_item(venue: str, source: str, recipients: list[str], texts: list[str], 
     ident = recipients[0].lower() if recipients else "tel:" + (phones or [""])[0]
     return {
         "id": ident, "venue": venue, "source": source, "recipients": recipients, "phones": phones or [],
-        "category": category, "lang": lang, "context": context, "about": " ".join((about or "").split())[:160],
+        "niche": niche, "category": category, "lang": lang, "context": context, "about": " ".join((about or "").split())[:160],
         "city": city, "country": config.country_of(city),
     }
 
@@ -379,7 +379,29 @@ def reject_reason(user, now: datetime) -> str | None:
     return None
 
 
-async def deliver(client, item: dict, st: OutreachState, now: datetime,
+async def deliver(client,item,st,now,at=None,account="leadfinder"):
+    result=await _deliver(client,item,st,now,at,account)
+    rec=getattr(st,result,{}).get(item["id"]) if result in ("failed","skipped","sent") else None
+    if rec:
+        rec.update(niche=item.get("niche"),account=account)
+    if os.getenv("LF_EPOCH") and (rec or result in ("blocked","error")):
+        import metrics
+        def save():
+            with metrics.cloud.connect() as db:
+                if rec:
+                    metrics.facts(db,result,item["id"],rec)
+                elif result=="blocked" and st.blocked_date:
+                    metrics.restriction(db,now.date(),account,"Ограничение Telegram",(account,str(now.date()),item["id"]))
+                else:
+                    metrics.event(db,"error",(str(now),item["id"]),now.date(),metrics.niche(item),account=account)
+        try:
+            await asyncio.to_thread(save)
+        except Exception as exc:
+            log.warning("LF metric deferred: %s",type(exc).__name__)
+    return result
+
+
+async def _deliver(client, item: dict, st: OutreachState, now: datetime,
                   at: datetime | None = None, account: str = "leadfinder") -> str:
     """Одно приветствие. С at сообщение ставится в отложенные на это время: дальше его отправит сам
     Telegram, даже если ноутбук выключен. Возвращает: sent, failed, skipped, retry, blocked (аккаунт
@@ -472,7 +494,7 @@ async def deliver(client, item: dict, st: OutreachState, now: datetime,
         log.warning("Сбой Telegram (%s) на %s, оставляю в очереди", type(e).__name__, contact_label(item))
         return "error"
     st.counters = counters
-    st.sent[item["id"]] = {"recipient": chosen, "venue": item["venue"], "text": text, "category": item["category"],
+    st.sent[item["id"]] = {"id":item["id"], "variant":text, "niche":item.get("niche"), "recipient": chosen, "venue": item["venue"], "text": text, "category": item["category"],
                            "source": item.get("source",""), "peer_id": getattr(entity,"id",None),
                            "lang": item["lang"], "at": (at or now).isoformat(), "date": today, "account": account,
                            "scheduled": bool(at), "reserve": bool(item.get("reserve"))}
@@ -925,6 +947,9 @@ async def cmd_plan(args) -> None:
         result = json.loads((DATA / "last_search.json").read_text("utf8"))
         fresh = [it for it in items if args.resend or it["id"] not in st.saved]
         phones = [it for it in stats["phone_only"] if args.resend or it["id"] not in st.saved]
+        if os.getenv("LF_EPOCH"):
+            import metrics
+            await asyncio.to_thread(metrics.save_batch,"found",fresh+phones,day)
         header = channel_report.summary(result, day, len(fresh), len(phones))
         chunks = []
         if fresh:

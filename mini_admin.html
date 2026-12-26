@@ -37,6 +37,34 @@
 <section id="mailing" hidden>
 <button class="aux" data-go="dashboard"><svg class="icon"><use href="#back"/></svg>К обзору</button>
 <div class="row"><h1>Рассылка</h1><button class="link" id="mailReload">Обновить</button></div>
-<div class="count" id="mailPeriods"></div>
-<div id="mailData" aria-live="polite"></div>
+<style>
+#ops{margin:19px 0 12px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+#ops .opTabs{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}
+#ops button{background:var(--wash);padding:10px 13px;border-radius:18px;font-weight:550;font-size:14px}
+#ops [aria-pressed=true]{background:var(--ink);color:white}
+#opTabs.opTabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
+#ops #opTabs button{font-size:clamp(12px,3.5vw,14px);padding:11px 2px;border-radius:13px}
+#opTabs button:last-child{grid-column:1/-1}
+#ops .opMain{background:var(--blue);color:#fff}
+#ops .opRemove{color:#a42d23}
+#ops .opBox{border:1px solid var(--line);padding:15px;border-radius:20px;margin:12px 0}
+#ops .opLine{display:flex;justify-content:space-between;align-items:center;gap:10px;margin:8px 0}
+#ops .opLine b{text-align:right}
+#ops input,#ops select,#ops textarea{display:block;font:inherit;font-size:16px;min-width:0;width:100%;border:1px solid var(--line);border-radius:12px;background:white;padding:10px;color:var(--ink);margin:5px 0 11px;box-sizing:border-box}
+#ops label{font-size:13px;color:var(--mute);display:block;min-width:0;flex:1}
+#ops .opTile{background:#f0f3ff;color:#1735ba;border-radius:18px;padding:15px}
+#ops .opTile strong{font-size:27px}
+#ops .track{height:7px;border-radius:8px;background:#ebedf4;margin:5px 0 12px;overflow:hidden}
+#ops .bar{height:100%;background:var(--blue);border-radius:8px}
+#ops .warn{color:#923f18;background:#fff4e8;padding:8px 11px;border-radius:10px}
+#ops .opInline{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+#ops .opInline>*{min-width:0}
+#ops small{margin-top:5px}
+#ops h2{margin:18px 0 11px}
+@media(max-width:355px){#ops .opInline label{flex-basis:100%}}
+</style>
+<div id="ops"><div class="opTabs" id="opTabs"></div><div id="opDates"></div>
+<div id="opContent" aria-live="polite"></div></div>
+<div id="opLegacy" hidden><div class="count" id="mailPeriods"></div>
+<div id="mailData" aria-live="polite"></div></div>
 </section>
