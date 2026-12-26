@@ -1,4 +1,4 @@
-"""Use only local files explicitly supplied for case reviews."""
+"""Rotate the bundled review library or an explicit local override."""
 from datetime import date
 import os
 from pathlib import Path
@@ -16,9 +16,9 @@ def local_file(source):
 def select(day, slot):
     """Rotate in pairs, independent of failed candidates and retries."""
     directory = os.getenv("CASE_AUDIO_DIR")
-    if not directory:
+    if directory == "" or slot < 0:
         return None
-    folder = Path(directory)
+    folder = Path(directory) if directory else Path(__file__).with_name("tracks")
     if not folder.is_dir():
         return None
     tracks = sorted(p for p in folder.iterdir() if p.suffix.lower() in FORMATS

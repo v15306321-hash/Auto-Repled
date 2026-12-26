@@ -9,6 +9,16 @@ from . import music
 
 
 class MusicTests(unittest.TestCase):
+    def test_bundled_cycle(self):
+        from datetime import date, timedelta
+        with patch.dict(os.environ, {}, clear=True):
+            days = [str(date(2026, 12, 27)+timedelta(days=n)) for n in range(11)]
+            pairs = [(music.select(day, 0), music.select(day, 1)) for day in days]
+            items = [music.local_file(f) for pair in pairs[:10] for f in pair]
+            self.assertEqual(len(set(items)), 20)
+            self.assertEqual(pairs[0], pairs[10])
+            self.assertEqual(pairs[4][1], music.select(days[4], 1))
+
     def test_no_generated_fallback(self):
         with patch.dict(os.environ, CASE_AUDIO_DIR=""):
             self.assertIsNone(music.select("2026-12-26", 0))
