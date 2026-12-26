@@ -1,4 +1,4 @@
-"""Create a scored video that shows the complete front page in both breakpoints."""
+"""Create a website review that shows the complete front page in both breakpoints."""
 import base64
 import math
 import subprocess
@@ -30,7 +30,7 @@ def scroll(duration):
             f"{t}-0.2))/{span-0.4}")
 
 
-def frame(browser,folder,background):
+def frame(browser,folder,background=5):
     page=browser.new_page(viewport=dict(width=1280,height=720))
     try:
         page.set_content(Path(__file__).with_name("frame.html").read_text(encoding="utf8"))
@@ -67,15 +67,17 @@ def encode(folder,host,day,niche,earlier,soundtrack=None):
     args=[imageio_ffmpeg.get_ffmpeg_exe(),"-v","error","-y","-filter_complex_threads","2"]
     for p in paths:
         args.extend(["-framerate",str(FPS),"-i",str(p)])
-    audio=soundtrack or folder/"score.wav"
-    if soundtrack is None:
-        music.score(audio,duration,host,day,niche,earlier)
-    args.extend(["-i",str(audio)])
-    mix=f"loudnorm=I=-15.5:TP=-3:LRA=7,afade=t=in:d=0.015,afade=t=out:st={duration-0.65}:d=0.65"
+    audio=soundtrack if soundtrack is not None else music.select(day,len(earlier))
+    audio_args=["-an"]
+    if audio is not None:
+        source=music.local_file(audio)
+        args.extend(["-protocol_whitelist","file","-stream_loop","-1","-i",str(source)])
+        mix=f"loudnorm=I=-15.5:TP=-3:LRA=7,afade=t=in:d=0.015,afade=t=out:st={duration-0.65}:d=0.65"
+        audio_args=["-map","3:a:0","-af",mix,"-ar","48000","-c:a","aac","-b:a","160k"]
     target=folder/"review.mp4"
     for quality in (21,25,28):
-        subprocess.run(args+["-filter_complex",";".join(graph),"-map","[out]","-map","3:a:0","-t",str(duration),
-            "-af",mix,"-ar","48000","-c:a","aac","-b:a","128k","-c:v","libx264","-threads","3","-preset","veryfast","-crf",str(quality),
+        subprocess.run(args+["-filter_complex",";".join(graph),"-map","[out]",*audio_args,"-t",str(duration),
+            "-c:v","libx264","-threads","3","-preset","veryfast","-crf",str(quality),
             "-pix_fmt","yuv420p","-movflags","+faststart",str(target)],check=True,timeout=240)
         if target.stat().st_size<=MAX_BYTES:
             return target,duration
