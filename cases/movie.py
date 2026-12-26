@@ -1,9 +1,14 @@
-"""Create a silent video that shows the complete front page in both breakpoints."""
+"""Create a scored video that shows the complete front page in both breakpoints."""
 import math
 import subprocess
 from pathlib import Path
 from PIL import Image
 import imageio_ffmpeg
+
+if __package__:
+    from . import music
+else:
+    import music
 
 FPS=24
 MAX_BYTES=6200000
@@ -18,7 +23,7 @@ def frame(browser,folder):
         page.close()
 
 
-def encode(folder):
+def encode(folder,host,day,niche,earlier):
     paths=[folder/n for n in ("base.png","desktop.jpg","mobile.jpg")]
     measures=[]
     for path,width,height in zip(paths[1:],(852,250),(494,540)):
@@ -41,10 +46,14 @@ def encode(folder):
     args=[imageio_ffmpeg.get_ffmpeg_exe(),"-v","error","-y","-filter_complex_threads","2"]
     for p in paths:
         args.extend(["-framerate",str(FPS),"-i",str(p)])
+    audio=folder/"score.wav"
+    music.score(audio,duration,host,day,niche,earlier)
+    args.extend(["-i",str(audio)])
+    mix=f"loudnorm=I=-15.5:TP=-3:LRA=7,afade=t=in:d=0.015,afade=t=out:st={duration-1.1}:d=1.1"
     target=folder/"review.mp4"
     for quality in (21,25,28):
-        subprocess.run(args+["-filter_complex",";".join(graph),"-map","[out]","-frames:v",str(FPS*duration),
-            "-an","-c:v","libx264","-threads","3","-preset","veryfast","-crf",str(quality),
+        subprocess.run(args+["-filter_complex",";".join(graph),"-map","[out]","-map","3:a:0","-t",str(duration),
+            "-af",mix,"-ar","48000","-c:a","aac","-b:a","128k","-c:v","libx264","-threads","3","-preset","veryfast","-crf",str(quality),
             "-pix_fmt","yuv420p","-movflags","+faststart",str(target)],check=True,timeout=240)
         if target.stat().st_size<=MAX_BYTES:
             return target,duration

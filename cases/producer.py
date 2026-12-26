@@ -197,7 +197,7 @@ def produce(browser,niche,url,plan,folder):
         for ctx in contexts:
             ctx.close()
     movie.frame(browser,folder)
-    video,_=movie.encode(folder)
+    video,_=movie.encode(folder,site,plan["day"],niche,plan["niches"])
     if call("preview",dict(host=site,niche=niche,day=plan["day"],draft=result["draft"]),video)["ok"]:
         plan["hosts"].append(site)
         plan["niches"].append(niche)
