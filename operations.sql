@@ -22,3 +22,13 @@ CREATE INDEX IF NOT EXISTS lf_cash_day ON lf_cash(day);
 CREATE INDEX IF NOT EXISTS lf_cash_customer ON lf_cash(customer);
 CREATE TABLE IF NOT EXISTS lf_notice(day date, name text, PRIMARY KEY(day,name));
 CREATE TABLE IF NOT EXISTS lf_limits(id bytea PRIMARY KEY,day date,account text,reason text,previous text[]);
+
+-- Daily website videos. Telegram retains the actual videos. Store only file IDs.
+CREATE TABLE IF NOT EXISTS lf_case(
+ id uuid PRIMARY KEY, created date NOT NULL, host text UNIQUE NOT NULL, niche text NOT NULL,
+ draft jsonb NOT NULL, video text, review_id bigint,
+ status text NOT NULL DEFAULT 'uploading' CHECK(status IN
+ ('uploading','pending','queued','skipped','sending','published','uncertain')),
+ slot date UNIQUE, number integer UNIQUE, posted_id bigint);
+CREATE INDEX IF NOT EXISTS lf_case_day ON lf_case(created);
+CREATE TABLE IF NOT EXISTS lf_case_calls(day date PRIMARY KEY, n int NOT NULL);

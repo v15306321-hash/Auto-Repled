@@ -234,6 +234,20 @@ def customer_prompt(lang):
 
 bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
+import case_review
+reviews=case_review.Reviews(bot,ADMIN_ID)
+dp.callback_query.register(reviews.callback,F.data.startswith("case:"))
+dp.message.register(reviews.listing,Command("cases"),F.chat.type=="private")
+
+
+async def case_editor(system,body):
+    if openai_client:
+        result=await openai_client.chat.completions.create(model=openai_models[0],max_tokens=7500,
+            messages=[dict(role="system",content=system),dict(role="user",content=body)])
+        return result.choices[0].message.content
+    result=await claude.messages.create(model=CLAUDE_MODEL,max_tokens=7500,system=system,
+        messages=[dict(role="user",content=body)])
+    return result.content[0].text
 search = mini.Search(bot, ADMIN_ID)
 # Gemini и DeepSeek говорят на формате OpenAI, поэтому используют один клиент
 if GEMINI_API_KEY or DEEPSEEK_API_KEY:
@@ -2560,6 +2574,7 @@ async def set_commands():
                 BotCommand(command="search", description="Тема · /search almaty food 30"),
                 BotCommand(command="status", description="Проверить поиск"),
                 BotCommand(command="cancel", description="Снять приоритет"),
+                BotCommand(command="cases", description="Кейсы · проверка и очередь публикаций"),
                 BotCommand(command="admin", description="Админ-панель"),
                 BotCommand(command="stats", description="Статистика за сегодня"),
                 BotCommand(command="start", description="Панель или меню клиента"),
@@ -2597,6 +2612,8 @@ async def on_startup():
         if memory.get("quota_until"):
             quota.marker("until",memory["quota_until"])
         asyncio.create_task(cloud_supervisor.watch(budget_notice))
+        if ADMIN_ID:
+            asyncio.create_task(reviews.schedule())
         check_task=asyncio.create_task(check_loop())
     if not memory.get("client_since"):
         memory["client_since"] = datetime.now(TASHKENT).strftime("%d.%m.%Y %H:%M")
@@ -2670,6 +2687,7 @@ def main():
     if os.getenv("LF_MODE") in ("verify", "live"):
         import cloud_supervisor
         app.cleanup_ctx.append(cloud_supervisor.lifecycle)
+    case_review.register(app,reviews,case_editor)
     mini.register(app, search, BOT_TOKEN, mini_order,
                   mini_dashboard, mini_public, mini_open_screen, user_lang)
     app.router.add_get("/", health)  # для пинга Render

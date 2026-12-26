@@ -1,0 +1,33 @@
+name: Avenue daily reviews
+on:
+  schedule:
+    - cron: '18 4 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: avenue-reviews
+  cancel-in-progress: false
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check intake
+        id: ready
+        run: python cases/producer.py ready
+      - name: Install recording tools
+        if: steps.ready.outputs.ready == 'yes'
+        run: |
+          pip install -r cases/requirements.txt
+          python -m playwright install chromium --with-deps
+      - name: Prepare two private reviews
+        if: steps.ready.outputs.ready == 'yes'
+        run: python cases/producer.py run
