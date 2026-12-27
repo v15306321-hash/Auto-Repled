@@ -200,7 +200,7 @@ def produce(browser,niche,url,plan,folder):
     import base64
     slot=len(plan["niches"])
     library=plan.get("audio",{})
-    track=movie.music.scheduled(plan["day"],slot,library.get("enabled"))
+    track=movie.music.scheduled(plan["day"],slot,library.get("enabled"),plan.get("offset"))
     if str(slot) in library.get("files",{}) and "CASE_AUDIO_DIR" not in os.environ:
         track=folder/"owner.mp3"
         track.write_bytes(base64.b64decode(library["files"][str(slot)],validate=True))
@@ -213,6 +213,8 @@ def produce(browser,niche,url,plan,folder):
 def run():
     from playwright.sync_api import sync_playwright
     plan=call("plan",{})
+    if not plan.get("ready",True):
+        return
     try:
         audio=call("audio",{})
         if audio["day"]==plan["day"]:
@@ -242,7 +244,8 @@ def run():
 if __name__=="__main__":
     if sys.argv[1]=="ready":
         try:
-            ready=len(call("plan",{})["niches"])<2
+            batch=call("plan",{})
+            ready=batch.get("ready",True) and len(batch["niches"])<2
         except Exception:
             ready=False
             print("Intake unavailable. No recordings requested.")

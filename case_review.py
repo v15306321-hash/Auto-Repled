@@ -48,20 +48,36 @@ def caption(d,number):
             "\n\nПишите нам – обсудим ваш бизнес или идею и сделаем сайт под вашу задачу — @nouvra 👨‍💻</i>")
 
 
+DELAYS={"today":0,"plus2":2,"plus3":3}
+
+
 def buttons(key,queued=False):
+    day=now().date()
+    def date_button(action,label):
+        target=day+timedelta(days=DELAYS[action])
+        return item(f"{label} · {target:%d.%m}",f"{action}_{day:%Y%m%d}")
     def item(t,action):
         return InlineKeyboardButton(text=t,callback_data=f"case:{action}:{key.hex}")
     rows=[[item("Снять с очереди","cancel")]] if queued else [
-        [item("Опубликовать сегодня","today")],[item("Оставить на завтра","tomorrow")],
+        [date_button("today","Опубликовать сегодня")],
+        [date_button("plus2","Через 2 дня")],
+        [date_button("plus3","Через 3 дня")],
         [item("Не публиковать","skip")]]
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def intake_open(db,day):
+    # Finish a partial pair even when the first preview was approved immediately.
+    latest,last_slot=db.execute("SELECT max(created),max(slot) FROM lf_case").fetchone()
+    return latest==day or all(d is None or d<=day-timedelta(days=2) for d in (latest,last_slot))
 
 
 def plan():
     with cloud.connect() as db:
         rows=db.execute("SELECT host,niche,created FROM lf_case ORDER BY created DESC").fetchall()
-    today=now().date()
-    return dict(hosts=[x[0] for x in rows],niches=[x[1] for x in rows if x[2]==today],
+        today=now().date()
+        ready=intake_open(db,today)
+    return dict(ready=ready,offset=sum(x[2]<today for x in rows),hosts=[x[0] for x in rows],niches=[x[1] for x in rows if x[2]==today],
                 day=str(today),recent=[x[1] for x in rows[:6]])
 
 
@@ -74,7 +90,7 @@ def reserve(host,niche,draft):
         db.execute("SELECT pg_advisory_xact_lock(hashtext('case-intake'))")
         day=now().date()
         rows=db.execute("SELECT niche FROM lf_case WHERE created=%s",(day,)).fetchall()
-        if len(rows)>=2 or (niche,) in rows:
+        if len(rows)>=2 or (niche,) in rows or not intake_open(db,day):
             return None
         key=uuid.uuid4()
         if db.execute("""INSERT INTO lf_case(id,created,host,niche,draft)
@@ -103,16 +119,17 @@ def decide(key,action,when):
         if action=="due":
             if state!="queued" or slot!=day or when.hour<12:
                 return
-        elif state!="pending" or action not in ("today","tomorrow","skip"):
+        elif state!="pending" or action not in (*DELAYS,"skip"):
             raise ValueError("Решение уже принято. Список доступен по /cases.")
         elif action=="skip":
             db.execute("UPDATE lf_case SET status='skipped' WHERE id=%s",(key,))
             return
         else:
-            slot=day+timedelta(days=int(action=="tomorrow"))
-            if db.execute("SELECT 1 FROM lf_case WHERE slot=%s",(slot,)).fetchone():
-                raise ValueError("Дата уже занята. Второй пост в этот день не выйдет.")
-            if action=="tomorrow":
+            slot=day+timedelta(days=DELAYS[action])
+            if db.execute("SELECT 1 FROM lf_case WHERE slot BETWEEN %s AND %s",
+                          (slot-timedelta(days=1),slot+timedelta(days=1))).fetchone():
+                raise ValueError("Между публикациями нужно минимум два календарных дня. Выберите другую дату.")
+            if action!="today":
                 db.execute("UPDATE lf_case SET status='queued',slot=%s WHERE id=%s",(slot,key))
                 return
         number=next_number(db)
@@ -158,13 +175,16 @@ class Reviews:
         await self.bot.edit_message_reply_markup(chat_id=self.owner,message_id=msg.message_id,reply_markup=buttons(key))
         return True
 
-    async def choose(self,key,action):
-        if action in ("today","tomorrow","due"):
+    async def choose(self,key,action,stamp=None):
+        if action in (*DELAYS,"due"):
             me=await self.bot.get_me()
             member=await self.bot.get_chat_member(CHANNEL,me.id)
             if not getattr(member,"can_post_messages",False) and member.status!="creator":
                 raise ValueError("У бота нет права публикации в @AvenueDigital.")
-        result=await asyncio.to_thread(decide,key,action,now())
+        when=now()
+        if stamp is not None and stamp!=when.strftime("%Y%m%d"):
+            raise ValueError("Дата на кнопке устарела. Откройте /cases для выбора новой даты.")
+        result=await asyncio.to_thread(decide,key,action,when)
         self.wake.set()
         if not result:
             return
@@ -183,20 +203,26 @@ class Reviews:
         await q.answer()
         try:
             _,action,raw=q.data.split(":")
-            if action not in ("today","tomorrow","skip","cancel"):
+            action,_,stamp=action.partition("_")
+            if action=="tomorrow":
+                raise ValueError("Расписание изменилось. Откройте /cases для выбора дня.")
+            if action not in (*DELAYS,"skip","cancel"):
                 return
             key=uuid.UUID(raw)
-            mid=await self.choose(key,action)
+            mid=await self.choose(key,action,stamp if action in DELAYS else None)
         except ValueError as exc:
             return await self.bot.send_message(self.owner,str(exc)[:160])
         except Exception:
             return await self.bot.send_message(self.owner,"Проверьте состояние через /cases и канал перед повтором.")
-        markup=buttons(key,action=="tomorrow") if action in ("tomorrow","cancel") else None
+        markup=buttons(key,action!="cancel") if action in ("plus2","plus3","cancel") else None
         try:
             await q.message.edit_reply_markup(reply_markup=markup)
         except Exception:
             pass
-        note={"tomorrow":"Запланировано на завтра, 12:00 по Ташкенту.",
+        if action in ("plus2","plus3"):
+            target=datetime.strptime(stamp,"%Y%m%d")+timedelta(days=DELAYS[action])
+            return await self.bot.send_message(self.owner,f"Запланировано на {target:%d.%m.%Y}, 12:00 по Ташкенту.")
+        note={
               "skip":"Этот вариант не выйдет.","cancel":"Снято с очереди.",
               "today":f"Опубликовано · https://t.me/AvenueDigital/{mid}"}
         await self.bot.send_message(self.owner,note[action])
@@ -305,12 +331,13 @@ def register(app,reviews,generate):
             from cryptography.fernet import Fernet
             from pathlib import Path
             import base64
-            today = str(now().date())
+            batch=await asyncio.to_thread(plan)
+            today=batch["day"]
             key = os.getenv("CASE_TRACK_KEY")
             audio = {}
             if key:
                 for slot in (0,1):
-                    idx = owner_index(today,slot)
+                    idx = owner_index(today,slot,batch['offset'])
                     if idx is not None:
                         file = Path(__file__).with_name("cases")/"private_audio"/f"{idx}.bin"
                         data = Fernet(key.encode()).decrypt(file.read_bytes())

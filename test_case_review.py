@@ -74,22 +74,22 @@ class CaseFlow(unittest.TestCase):
             for call in bot.send_video.await_args_list:
                 self.assertEqual(call.args[0],123)
             a,b=[row[0] for row in c.drafts()]
-            await svc.choose(a,"tomorrow")
+            await svc.choose(a,"plus2")
             self.assertEqual(bot.send_video.await_count,2)
             with self.assertRaises(ValueError):
-                await svc.choose(b,"tomorrow")
+                await svc.choose(b,"plus2")
             await svc.choose(a,"cancel")
-            await svc.choose(a,"tomorrow")
+            await svc.choose(a,"plus2")
             await svc.choose(b,"today")
             with self.assertRaises(ValueError):
                 await svc.choose(b,"today")
             self.assertEqual(bot.send_video.await_count,3)
             self.assertEqual(bot.send_video.await_args.args,(c.CHANNEL,"stored"))
             self.assertIn("Кейс №6",bot.send_video.await_args.kwargs["caption"])
-            with patch.object(c,"now",return_value=(clock+timedelta(days=1)).replace(hour=11)):
+            with patch.object(c,"now",return_value=(clock+timedelta(days=2)).replace(hour=11)):
                 await svc.choose(a,"due")
                 self.assertEqual(bot.send_video.await_count,3)
-            with patch.object(c,"now",return_value=clock+timedelta(days=1)):
+            with patch.object(c,"now",return_value=clock+timedelta(days=2)):
                 await svc.choose(a,"due")
                 await svc.choose(a,"due")
                 self.assertIn("Кейс №7",bot.send_video.await_args.kwargs["caption"])
@@ -119,7 +119,28 @@ class CaseFlow(unittest.TestCase):
     def test_missed_date(self):
         k,_=c.reserve("example.ru","food",DRAFT)
         c.finish_preview(k,"id",3)
-        c.decide(k,"tomorrow",self.now)
-        with patch.object(c,"now",return_value=self.now+timedelta(days=2)):
+        c.decide(k,"plus2",self.now)
+        with patch.object(c,"now",return_value=self.now+timedelta(days=3)):
             self.assertIsNone(c.due())
             self.assertEqual(c.drafts()[0][1],"pending")
+
+    def test_spacing_and_pause(self):
+        clock=self.now.replace(hour=15)
+        with patch.object(c,"now",return_value=clock):
+            a,b=[c.reserve(f"site{i}.ru",str(i),DRAFT)[0] for i in range(2)]
+            for key in (a,b):
+                c.finish_preview(key,"video",123)
+            c.decide(a,"today",clock)
+            c.complete(a,42)
+            with self.assertRaises(ValueError):
+                c.decide(b,"today",clock+timedelta(days=1))
+            c.decide(b,"plus3",clock)
+            self.assertEqual(c.due(),(b,clock.date()+timedelta(days=3)))
+        for delta in (1,2,3,4,5):
+            with patch.object(c,"now",return_value=clock+timedelta(days=delta)):
+                self.assertEqual(c.plan()["ready"],delta==5)
+                if delta==3:
+                    self.assertIsNotNone(c.decide(b,"due",c.now()))
+                    c.complete(b,43)
+                if delta<5:
+                    self.assertIsNone(c.reserve("late.ru","food",DRAFT))
