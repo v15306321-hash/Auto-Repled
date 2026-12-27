@@ -197,7 +197,14 @@ def produce(browser,niche,url,plan,folder):
         for ctx in contexts:
             ctx.close()
     movie.frame(browser,folder)
-    video,_=movie.encode(folder,site,plan["day"],niche,plan["niches"])
+    import base64
+    slot=len(plan["niches"])
+    library=plan.get("audio",{})
+    track=movie.music.scheduled(plan["day"],slot,library.get("enabled"))
+    if str(slot) in library.get("files",{}) and "CASE_AUDIO_DIR" not in os.environ:
+        track=folder/"owner.mp3"
+        track.write_bytes(base64.b64decode(library["files"][str(slot)],validate=True))
+    video,_=movie.encode(folder,site,plan["day"],niche,plan["niches"],soundtrack=track)
     if call("preview",dict(host=site,niche=niche,day=plan["day"],draft=result["draft"]),video)["ok"]:
         plan["hosts"].append(site)
         plan["niches"].append(niche)
@@ -206,6 +213,12 @@ def produce(browser,niche,url,plan,folder):
 def run():
     from playwright.sync_api import sync_playwright
     plan=call("plan",{})
+    try:
+        audio=call("audio",{})
+        if audio["day"]==plan["day"]:
+            plan["audio"]=audio
+    except Exception:
+        print("Private library unavailable, using bundled tracks.")
     started=time.monotonic()
     with sync_playwright() as pw:
         clean={k:v for k,v in os.environ.items() if k in ("PATH","LANG","HOME","TEMP","TMP","TMPDIR","SystemRoot")}

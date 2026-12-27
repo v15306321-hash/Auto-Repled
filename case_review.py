@@ -300,6 +300,23 @@ def register(app,reviews,generate):
         if not reviews.owner or quota.blocked() or os.getenv("LF_MODE")!="live":
             raise web.HTTPServiceUnavailable()
         action=req.match_info["operation"]
+        if action=="audio":
+            from cases.music import owner_index
+            from cryptography.fernet import Fernet
+            from pathlib import Path
+            import base64
+            today = str(now().date())
+            key = os.getenv("CASE_TRACK_KEY")
+            audio = {}
+            if key:
+                for slot in (0,1):
+                    idx = owner_index(today,slot)
+                    if idx is not None:
+                        file = Path(__file__).with_name("cases")/"private_audio"/f"{idx}.bin"
+                        data = Fernet(key.encode()).decrypt(file.read_bytes())
+                        audio[str(slot)] = base64.b64encode(data).decode("ascii")
+            return web.json_response(dict(day=today, enabled=bool(key), files=audio),
+                                     headers={"Cache-Control":"no-store"})
         if action=="plan":
             return web.json_response(await asyncio.to_thread(plan))
         if action=="copy":
