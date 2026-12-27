@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import uuid
+import message_content as content
 
 from aiohttp import web
 from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
@@ -51,17 +52,18 @@ def caption(d,number):
 DELAYS={"today":0,"plus2":2,"plus3":3}
 
 
-def buttons(key,queued=False):
+def buttons(key,queued=False,revision=0):
     day=now().date()
     def date_button(action,label):
         target=day+timedelta(days=DELAYS[action])
         return item(f"{label} · {target:%d.%m}",f"{action}_{day:%Y%m%d}")
     def item(t,action):
-        return InlineKeyboardButton(text=t,callback_data=f"case:{action}:{key.hex}")
+        return InlineKeyboardButton(text=t,callback_data=f"case:{action}:{key.hex}.{revision}")
     rows=[[item("Снять с очереди","cancel")]] if queued else [
         [date_button("today","Опубликовать сегодня")],
         [date_button("plus2","Через 2 дня")],
         [date_button("plus3","Через 3 дня")],
+        [item("✏️ Текст и вложение","edit")],
         [item("Не публиковать","skip")]]
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -105,7 +107,20 @@ def finish_preview(key,video,mid):
                        WHERE id=%s AND status='uploading'""",(video,mid,key))
 
 
-def decide(key,action,when):
+def editable(key, revision, change=None):
+    with cloud.connect() as db:
+        row=db.execute("SELECT draft,video FROM lf_case WHERE id=%s AND status='pending' FOR UPDATE",
+                       (key,)).fetchone()
+        if not row or row[0].get("revision",0)!=revision:
+            raise ValueError("Откройте актуальный черновик через /cases. Для правки отложенного поста снимите его с очереди.")
+        draft,video=row
+        if change is not None:
+            draft.update(content=change, revision=revision+1)
+            db.execute("UPDATE lf_case SET draft=%s WHERE id=%s",(Jsonb(draft),key))
+        return draft,video,next_number(db)
+
+
+def decide(key,action,when,revision=None):
     day=when.date()
     with cloud.connect() as db:
         db.execute("SELECT pg_advisory_xact_lock(hashtext('case-publish'))")
@@ -113,6 +128,8 @@ def decide(key,action,when):
         if not row or not row[2]:
             raise ValueError("Этот вариант недоступен.")
         state,slot,video,draft=row
+        if revision is not None and revision!=draft.get("revision",0):
+            raise ValueError("Это старая версия кейса. Откройте /cases.")
         if action=="cancel" and state=="queued":
             db.execute("UPDATE lf_case SET slot=NULL,status='pending' WHERE id=%s",(key,))
             return
@@ -134,7 +151,7 @@ def decide(key,action,when):
                 return
         number=next_number(db)
         db.execute("UPDATE lf_case SET status='sending',slot=%s,number=%s WHERE id=%s",(slot,number,key))
-        return video,caption(draft,number)
+        return video,caption(draft,number),draft.get("content",{}),number
 
 
 def complete(key,mid):
@@ -153,7 +170,7 @@ def due():
 
 def drafts():
     with cloud.connect() as db:
-        return db.execute("""SELECT id,status,slot,host,review_id FROM lf_case
+        return db.execute("""SELECT id,status,slot,host,review_id,coalesce((draft->>'revision')::int,0) FROM lf_case
               WHERE status IN ('queued','pending','uncertain','sending','uploading')
               ORDER BY slot NULLS LAST,created DESC LIMIT 12""").fetchall()
 
@@ -162,6 +179,7 @@ class Reviews:
     def __init__(self,bot,owner):
         self.bot,self.owner=bot,owner
         self.wake=asyncio.Event()
+        self.editor=None
 
     async def preview(self,host,niche,draft,video):
         result=await asyncio.to_thread(reserve,host,niche,valid_draft(draft))
@@ -175,7 +193,7 @@ class Reviews:
         await self.bot.edit_message_reply_markup(chat_id=self.owner,message_id=msg.message_id,reply_markup=buttons(key))
         return True
 
-    async def choose(self,key,action,stamp=None):
+    async def choose(self,key,action,stamp=None,revision=None):
         if action in (*DELAYS,"due"):
             me=await self.bot.get_me()
             member=await self.bot.get_chat_member(CHANNEL,me.id)
@@ -184,13 +202,13 @@ class Reviews:
         when=now()
         if stamp is not None and stamp!=when.strftime("%Y%m%d"):
             raise ValueError("Дата на кнопке устарела. Откройте /cases для выбора новой даты.")
-        result=await asyncio.to_thread(decide,key,action,when)
+        result=await asyncio.to_thread(decide,key,action,when,revision)
         self.wake.set()
         if not result:
             return
-        video,body=result
+        video,body,doc,number=result
         try:
-            msg=await self.bot.send_video(CHANNEL,video,caption=body,parse_mode="HTML",supports_streaming=True)
+            msg=await content.send(self.bot,CHANNEL,doc,body,number=number,fallback_video=video)
         except Exception:
             await asyncio.to_thread(complete,key,None)
             raise ValueError("Не удалось подтвердить публикацию. Проверьте канал. Повтора не будет.") from None
@@ -206,15 +224,20 @@ class Reviews:
             action,_,stamp=action.partition("_")
             if action=="tomorrow":
                 raise ValueError("Расписание изменилось. Откройте /cases для выбора дня.")
+            raw,_,rev=raw.partition(".")
+            key=uuid.UUID(raw)
+            revision=int(rev or 0)
+            if action=="edit" and self.editor:
+                await self.editor(key,revision)
+                return
             if action not in (*DELAYS,"skip","cancel"):
                 return
-            key=uuid.UUID(raw)
-            mid=await self.choose(key,action,stamp if action in DELAYS else None)
+            mid=await self.choose(key,action,stamp if action in DELAYS else None,revision)
         except ValueError as exc:
             return await self.bot.send_message(self.owner,str(exc)[:160])
         except Exception:
             return await self.bot.send_message(self.owner,"Проверьте состояние через /cases и канал перед повтором.")
-        markup=buttons(key,action!="cancel") if action in ("plus2","plus3","cancel") else None
+        markup=buttons(key,action!="cancel",revision) if action in ("plus2","plus3","cancel") else None
         try:
             await q.message.edit_reply_markup(reply_markup=markup)
         except Exception:
@@ -236,11 +259,11 @@ class Reviews:
             return await msg.answer("Очередь временно недоступна.")
         if not rows:
             return await msg.answer("Пока нет вариантов для проверки.")
-        for key,status,day,host,mid in rows:
+        for key,status,day,host,mid,revision in rows:
             label={"pending":"На проверке","queued":str(day)+" · 12:00","uploading":"Проверьте загрузку",
                    "sending":"Проверьте канал","uncertain":"Проверьте канал"}[status]
             await msg.answer(host+" · "+label,reply_to_message_id=mid,allow_sending_without_reply=True,
-                 reply_markup=buttons(key,status=="queued") if status in ("pending","queued") else None)
+                 reply_markup=buttons(key,status=="queued",revision) if status in ("pending","queued") else None)
 
     async def schedule(self):
         retry=60

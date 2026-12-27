@@ -555,7 +555,7 @@ function setupAdmin(){
   const mb=el('button',$('mailPeriods'),'',d==='0'?'Всё время':t);mb.dataset.days=d;mb.onclick=()=>loadMail(d);
  }
  drawPanel(data.panel);
- for(const [id,symbol,name] of [['settings','tune','Панель и автоответчик'],['buttons','grid','Кнопки меню клиента'],['details','card','Реквизиты и контакт'],['ai','botIcon','Нейросеть'],['accounts','team','Аккаунты']]){
+ for(const [id,symbol,name] of [['settings','tune','Панель и автоответчик'],['buttons','grid','Кнопки меню клиента'],['messages','list','Сообщения и вложения'],['details','card','Реквизиты и контакт'],['ai','botIcon','Нейросеть'],['accounts','team','Аккаунты']]){
   manage('controls',symbol,name,'Открыть в Telegram',id);
  }
  card($('controls'),'homeIcon','Меню глазами клиента','Посмотреть витрину студии',()=>location.href=data.demo?'/':'/mini?shop=1'+launchHash);
@@ -622,7 +622,8 @@ async function init(){
  tg?.ready();tg?.expand();
  if(tg?.isVersionAtLeast('6.9')){tg.setHeaderColor('#ffffff');tg.setBackgroundColor('#ffffff')}
  const url=new URLSearchParams(location.search),requested=url.get('item'),tool=url.get('tool');
- data=await api('init',{view:requested||url.has('shop')?'shop':'default'});
+ const intent=url.get('view'),checkout=['order','payment','pay'].includes(intent);
+ data=await api('init',{view:requested||checkout||url.has('shop')?'shop':'default'});
  const admin=data.admin;
  if(!admin){
   ui=data.ui;
@@ -649,7 +650,14 @@ async function init(){
  for(const b of document.querySelectorAll('[data-go]'))b.onclick=()=>show(b.dataset.go);
  if(!admin&&(url.get('plan')==='once'||Object.hasOwn(data.items.landing.deals,url.get('plan'))))plan=url.get('plan');
  if(admin)setupAdmin();else setupShop(requested);
- show(admin?(['find','results','mailing'].includes(tool)?tool:'dashboard'):(requested?'pay':['services','works'].includes(url.get('view'))?url.get('view'):'home'));
+ show(admin?(['find','results','mailing'].includes(tool)?tool:'dashboard'):(requested||checkout?'pay':['services','works'].includes(intent)?intent:'home'));
+ if(!admin&&checkout){
+  const target=$(intent==='order'?'order':'receipt');
+  requestAnimationFrame(()=>{
+   target.scrollIntoView({block:'center'});
+   target.focus({preventScroll:true});
+  });
+ }
 }
 init().catch(e=>feedback(e.message));
 </script>

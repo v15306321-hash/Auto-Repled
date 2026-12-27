@@ -144,3 +144,30 @@ class CaseFlow(unittest.TestCase):
                     c.complete(b,43)
                 if delta<5:
                     self.assertIsNone(c.reserve("late.ru","food",DRAFT))
+
+    def test_edited_case_requires_current_revision(self):
+        key,_=c.reserve("edit.example","coffee",DRAFT)
+        c.finish_preview(key,"original",99)
+        doc={"kind":"photo","file":"photo-id","text":"🔥 Пример","entities":[
+            {"type":"custom_emoji","offset":0,"length":2,"custom_emoji_id":"234"}]}
+        draft,video,no=c.editable(key,0,doc)
+        self.assertEqual((video,draft["revision"]),("original",1))
+        self.assertEqual(c.drafts()[0][-1],1)
+        with self.assertRaises(ValueError):
+            c.editable(key,0,{})
+        with self.assertRaises(ValueError):
+            c.decide(key,"today",self.now,0)
+        c.decide(key,"plus2",self.now,1)
+        with self.assertRaises(ValueError):
+            c.editable(key,1,{})
+        bot=AsyncMock()
+        bot.get_chat_member.return_value=NS(can_post_messages=True)
+        bot.send_photo.return_value=NS(message_id=456)
+        with patch.object(c,"now",return_value=(self.now+timedelta(days=2)).replace(hour=12)):
+            asyncio.run(c.Reviews(bot,123).choose(key,"due"))
+        bot.send_video.assert_not_called()
+        self.assertEqual(bot.send_photo.await_args.args,(c.CHANNEL,"photo-id"))
+        kw=bot.send_photo.await_args.kwargs
+        self.assertTrue(kw["caption"].endswith("🔥 Пример"))
+        self.assertEqual(kw["caption_entities"][-1].custom_emoji_id,"234")
+        self.assertIsNone(c.due())

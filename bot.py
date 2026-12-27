@@ -4,6 +4,9 @@ Avenue Digital — бизнес-бот: отвечает клиентам в л�
 Стек: aiogram 3 + openai/anthropic SDK, вебхук (под Render Web Service).
 """
 import os
+import secrets
+from aiogram.exceptions import TelegramBadRequest
+import message_content as content
 import re
 import io
 import html
@@ -316,7 +319,8 @@ MEMORY_DEFAULTS = {
     "seen_chats": [],
     "report_day": "",     # за какой день отчёт уже отправлен
     "buttons": {},        # правки кнопок из панели: ключ -> {"text": {язык: текст}, "style", "hidden"}
-    "menu_order": [],     # порядок кнопок главного меню
+    "menu_order": [],
+    "messages": {},     # порядок кнопок главного меню
 }
 
 
@@ -1698,7 +1702,16 @@ def ebtn(lang: str, key: str, data: str | None = None, url: str | None = None) -
     text, icon = button_text(lang, key), conf.get("emoji_id")
     if icon:
         text = strip_emoji(text)
-    return btn(text, data, STYLE_BY_NAME[button_style(key)], url=url, icon=icon)
+    button=btn(text, data, STYLE_BY_NAME[button_style(key)], url=url, icon=icon)
+    if key in ("btn_order","btn_order_item","btn_pay","btn_how_pay"):
+        mode="order" if key in ("btn_order","btn_order_item") else "payment"
+        target=(data or "").rsplit(":",1)[-1]
+        service=target if target in tx.ITEMS else "landing"
+        view=f"?shop=1&view={mode}&item={service}&lang={lang}"
+        if target=="sub":
+            view+="&plan=monthly"
+        return button.model_copy(update={"callback_data":None,"web_app":mini.button(BASE_URL,text,view).web_app})
+    return button
 
 
 def menu_order() -> list[str]:
@@ -1821,7 +1834,7 @@ def shop_screen(lang: str, screen: str):
         text = f"{item_line(lang, key)}\n\n{pricing.service(key, lang)['desc']}"
         extra = [[shop_button(lang, "choose", "?item=" + key)]]
         return text, kb(*extra, [ebtn(lang, "btn_order_item", f"s:order:{key}")],
-                        [ebtn(lang, "btn_how_pay", "s:pay")], [back(section)])
+                        [ebtn(lang, "btn_how_pay", f"s:pay:{key}")], [back(section)])
     if screen == "sub":
         lines = [item_line(lang, key, subscriptions_only=True) for key in tx.ITEMS]
         extra = [[shop_button(lang, plan, "?item=landing&plan=" + plan)] for plan in mini.TERMS]
@@ -1853,7 +1866,7 @@ async def open_shop(message: Message, uid: int, screen: str) -> None:
         memory["users"].setdefault(str(uid), {"first": today()})
         await show(None, message.chat.id, *lang_screen(screen if screen in ("prices", "pay") else "menu"), edit=False)
         return
-    await show(None, message.chat.id, *shop_screen(lang, screen), edit=False)
+    await show_shop(None,message.chat.id,lang,screen)
 
 
 ORDER_WHAT = {"menu": "общая заявка", "pay": "хочет оплатить", "sub": "подписка"}
@@ -1894,7 +1907,7 @@ async def record_order(user, lang, item, from_app=False):
             confirmation = html.escape(item) + "\n\n" + confirmation
         await bot.send_message(uid, confirmation, reply_markup=kb([btn(t(lang, "btn_menu"), "s:menu")]))
         if from_app:
-            await show(None, uid, *shop_screen(lang, "pay"), edit=False)
+            await show_shop(None,uid,lang,"pay")
     except Exception:
         logging.exception("Не удалось доставить подтверждение заявки")
     return t(lang, "order_done")
@@ -1934,13 +1947,15 @@ async def on_shop_button(cb: CallbackQuery):
     if action == "setlang":
         lang = parts[2] if len(parts) > 2 and parts[2] in tx.LANGS else "ru"
         set_user_lang(uid, lang)
-        await show(msg, uid, *shop_screen(lang, parts[3] if len(parts) > 3 else "menu"))
+        await show_shop(msg,uid,lang,parts[3] if len(parts)>3 else "menu")
         return
     if action == "lang" or not lang:
         await show(msg, uid, *lang_screen())
         return
     if action == "order":
-        await make_order(cb, lang, parts[2] if len(parts) > 2 else "menu")
+        # Legacy callbacks must not create a lead by opening an order form.
+        item=parts[2] if len(parts)>2 else "menu"
+        await show_shop(msg,uid,lang,"item:"+item if item in tx.ITEMS else "menu")
         return
     if action == "paid":
         awaiting_receipt[uid] = time.time()
@@ -1951,7 +1966,7 @@ async def on_shop_button(cb: CallbackQuery):
         bump("price_views", uid)
     if action == "pay":
         bump("pay_views", uid)
-    await show(msg, uid, *shop_screen(lang, ":".join(parts[1:])))
+    await show_shop(msg,uid,lang,":".join(parts[1:]))
 
 
 async def on_visitor_message(message: Message) -> None:
@@ -2063,11 +2078,14 @@ def panel_kb() -> InlineKeyboardMarkup:
         [btn("💳 Реквизиты и контакт", "a:pay"), btn("🤖 Нейросеть", "a:ai")],
         [pause],
         [btn("🎨 Кнопки меню клиента", "a:bt", BLUE)],
+        [btn("📝 Сообщения и вложения", "cms:list:-", BLUE)],
         [btn("👀 Меню глазами клиента", "s:menu", GREEN)],
     )
 
 
 async def show_panel(message: Message, edit: bool = False) -> None:
+    admin_input.pop(ADMIN_ID,None)
+    editing.clear()
     await show(message, ADMIN_ID, panel_text(), panel_kb(), edit=edit)
 
 
@@ -2180,7 +2198,7 @@ def buttons_screen():
         rows.append([btn(f"{STYLE_DOT[button_style(key)]}{hidden} {button_text('ru', key)}"[:60], f"a:be:{key}")])
     text = ("🎨 <b>Кнопки меню клиента</b>\nНажмите кнопку, чтобы поменять её текст (со смайликом), цвет "
             "или скрыть её.\n🔵 синий · 🟢 зелёный · 🔴 красный · ⚪ обычный · 🙈 скрыта")
-    return text, kb(*rows, [btn("↕️ Порядок главного меню", "a:bo", BLUE)],
+    return text, kb([btn("📝 Сообщения и вложения","cms:list:-")],*rows, [btn("↕️ Порядок главного меню", "a:bo", BLUE)],
                     [btn("♻️ Сбросить все кнопки", "a:brs", RED)], HOME)
 
 
@@ -2387,9 +2405,196 @@ async def on_admin_button(cb: CallbackQuery):
     await show_panel(msg, edit=True)
 
 
+# Only the owner can prepare a new version. Live buttons are never shown on an unsaved draft.
+EDIT_SCREENS = {"menu":"Приветствие", "prices":"Стоимость услуг", "sites":"Сайты", "bots":"Боты",
+                "sub":"Подписка", "pay":"Оплата и реквизиты",
+                **{"item_"+key:name for key,name in tx.T["ru"]["names"].items() if key in tx.ITEMS}}
+editing = {}
+
+
+def editor_menu():
+    return "Выберите сообщение для редактирования.", kb(
+        *[[btn(title, "cms:lang:"+key)] for key,title in EDIT_SCREENS.items()], HOME)
+
+
+def content_key(screen):
+    if screen.startswith("item:"):
+        return screen.replace(":","_",1)
+    return "prices" if screen=="price" else screen if screen in EDIT_SCREENS else "menu"
+
+
+def menu_doc(lang,key,doc):
+    # An edited introduction must not freeze a price or replace the owner's payment details.
+    if "text" not in doc or key in ("menu","prices"):
+        return doc
+    screen=key.replace("item_","item:",1)
+    body=shop_screen(lang,screen)[0]
+    if key.startswith("item_"):
+        body=item_line(lang,key[5:])
+    elif key in ("sites","bots","sub"):
+        body=body.partition("\n\n")[2]
+    elif key=="pay":
+        body=body[len(t(lang,"pay_title")):].strip()
+    return {**doc,"text":doc["text"]+"\n\n"+html.unescape(re.sub(r"<[^>]*>","",body))}
+
+
+async def show_shop(msg,uid,lang,screen):
+    text,markup=shop_screen(lang,screen)
+    key=content_key(screen)
+    doc=memory["messages"].get(lang+":"+key,{})
+    if doc:
+        try:
+            await content.send(bot,uid,menu_doc(lang,key,doc),text,markup)
+        except TelegramBadRequest:
+            logging.warning("Cannot display menu attachment for %s",key)
+            return await show(None,uid,text,markup,edit=False)
+        if msg:
+            try:
+                await msg.edit_reply_markup(reply_markup=None)
+            except TelegramBadRequest:
+                pass
+    else:
+        await show(msg,uid,text,markup,edit=bool(msg and msg.text))
+
+
+async def preview_content(state):
+    doc=state["doc"]
+    token=state["token"]
+    def tool(title,action):
+        return btn(title,f"cms:{action}:{token}")
+    rows=[[tool("✏️ Изменить текст","text"),tool("📎 Фото или видео","media")]]
+    if doc.get("file"):
+        rows.append([tool("Вернуть исходное вложение" if "case" in state else "Убрать вложение","detach")])
+    rows.append([tool("Вернуть оригинал","reset"),tool("Отмена","stop")])
+    if doc!=state["original"]:
+        rows.append([tool("✅ Сохранить изменения","save")])
+    if "case" in state:
+        return await content.send(bot,ADMIN_ID,doc,state["default"],kb(*rows),
+                                  state["number"],state["video"])
+    key,lang=state["key"],state["lang"]
+    rendered=menu_doc(lang,key,doc)
+    if content.units(rendered.get("text",""))>(1024 if doc.get("file") else 4096):
+        raise ValueError("Сократите текст. Учтите место для цен или реквизитов.")
+    return await content.send(bot,ADMIN_ID,rendered,state["default"],kb(*rows))
+
+
+async def begin_content(doc,**fields):
+    admin_input.pop(ADMIN_ID,None)
+    state=dict(doc=doc,original=doc,token=secrets.token_hex(6),**fields)
+    await preview_content(state)
+    editing[ADMIN_ID]=state
+
+
+async def edit_case(key,revision):
+    draft,video,number=await asyncio.to_thread(case_review.editable,key,revision)
+    await begin_content(draft.get("content",{}),case=key,revision=revision,video=video,
+                        number=number,default=case_review.caption(draft,number))
+
+
+reviews.editor=edit_case
+
+
+async def replace_preview(state,doc):
+    # Rotate the token on every change so an old preview cannot save a newer draft.
+    new={**state,"doc":doc,"token":secrets.token_hex(6)}
+    await preview_content(new)
+    editing[ADMIN_ID]=new
+    admin_input.pop(ADMIN_ID,None)
+
+
+@dp.callback_query(F.data.startswith("cms:"))
+async def on_content_button(cb: CallbackQuery):
+    if not ADMIN_ID or cb.from_user.id!=ADMIN_ID or not cb.message or cb.message.chat.id!=ADMIN_ID:
+        return await cb.answer("Только для владельца",show_alert=True)
+    await cb.answer()
+    _,action,arg=cb.data.split(":",2)
+    try:
+        if action=="list":
+            admin_input.pop(ADMIN_ID,None)
+            editing.clear()
+            return await show(None,ADMIN_ID,*editor_menu(),edit=False)
+        if action=="lang" and arg in EDIT_SCREENS:
+            admin_input.pop(ADMIN_ID,None)
+            editing.clear()
+            rows=[[btn(flag+" "+title,f"cms:open:{arg}:{lang}")] for lang,(flag,title) in tx.LANGS.items()]
+            return await bot.send_message(ADMIN_ID,EDIT_SCREENS[arg]+" · выберите язык",
+                                          reply_markup=kb(*rows,[btn("Назад","cms:list:-")]))
+        if action=="open":
+            key,lang=arg.split(":")
+            if lang not in tx.LANGS or key not in EDIT_SCREENS:
+                return
+            doc=memory["messages"].get(lang+":"+key,{})
+            default=shop_screen(lang,key.replace("item_","item:",1))[0]
+            return await begin_content(doc,key=key,lang=lang,default=default)
+        state=editing.get(ADMIN_ID)
+        if not state or state["token"]!=arg:
+            raise ValueError("Этот просмотр устарел. Откройте редактор заново.")
+        if action=="stop":
+            editing.clear()
+            admin_input.pop(ADMIN_ID,None)
+            return await bot.send_message(ADMIN_ID,"Изменения отменены.")
+        if action in ("text","media"):
+            prompt=("Пришлите текст с оформлением Telegram, ссылками и эмодзи." if action=="text"
+                    else "Пришлите одно фото или видео. Подпись заменит текст, без подписи текст сохранится.")
+            if "case" in state:
+                prompt+=" Номер кейса добавится автоматически, без него оставьте до 1000 знаков."
+            elif state["key"] not in ("menu","prices"):
+                prompt+=" Цены или реквизиты добавляются автоматически."
+            await bot.send_message(ADMIN_ID,prompt+" Для отмены откройте /admin.")
+            admin_input[ADMIN_ID]="content:"+action+":"+arg
+            return
+        if action in ("detach","reset"):
+            doc={} if action=="reset" else {k:v for k,v in state["doc"].items() if k not in ("file","kind")}
+            return await replace_preview(state,doc)
+        if action!="save" or state["doc"]==state["original"]:
+            return
+        editing.clear()
+        admin_input.pop(ADMIN_ID,None)
+        if "case" in state:
+            key=state["case"]
+            draft,video,number=await asyncio.to_thread(case_review.editable,key,state["revision"],state["doc"])
+            await content.send(bot,ADMIN_ID,state["doc"],case_review.caption(draft,number),
+                               case_review.buttons(key,revision=draft["revision"]),number,video)
+            return await bot.send_message(ADMIN_ID,"Черновик сохранён. Для публикации выберите дату под новой версией.")
+        target=state["lang"]+":"+state["key"]
+        if state["doc"]:
+            memory["messages"][target]=state["doc"]
+        else:
+            memory["messages"].pop(target,None)
+        mark_dirty()
+        await save_memory()
+        note="Сохранено." if not memory_dirty else "Применено. Запись в память будет повторена."
+        await bot.send_message(ADMIN_ID,note+" "+EDIT_SCREENS[state["key"]]+" · "+tx.LANGS[state["lang"]][1],
+                               reply_markup=kb([btn("Другие сообщения","cms:list:-")],HOME))
+    except ValueError as exc:
+        await bot.send_message(ADMIN_ID,str(exc)[:190])
+    except Exception:
+        logging.exception("Owner editor unavailable")
+        await bot.send_message(ADMIN_ID,"Проверьте сохранённую версию в /admin или /cases.")
+
+
+async def receive_content(message,mode):
+    _,kind,token=mode.split(":")
+    state=editing.get(ADMIN_ID)
+    if not state or state["token"]!=token:
+        return await message.answer("Откройте редактор заново.")
+    try:
+        if kind=="text" and not message.text:
+            raise ValueError("Пришлите только текст.")
+        if kind=="media" and not (message.photo or message.video):
+            raise ValueError("Нужно одно фото или видео.")
+        doc=content.capture(message,state["doc"],case="case" in state)
+        await replace_preview(state,doc)
+    except (ValueError,TelegramBadRequest) as exc:
+        admin_input[ADMIN_ID]=mode
+        await message.answer("Проверьте длину и оформление." if isinstance(exc,TelegramBadRequest) else str(exc))
+
+
 async def on_admin_message(message: Message) -> None:
     """Админ пишет боту: ввод реквизитов/контакта, ответ посетителю (reply на его сообщение) или подсказка."""
     mode = admin_input.pop(ADMIN_ID, None)
+    if mode and mode.startswith("content:"):
+        return await receive_content(message,mode)
     text = (message.text or "").strip()
     if mode and mode.startswith("emo:") and text:
         key = mode[4:]
@@ -2666,10 +2871,10 @@ async def mini_open_screen(uid, key):
         if not user_lang(uid):
             set_user_lang(uid, "ru")
         bump("pay_views", uid)
-        screen = shop_screen(user_lang(uid), "pay")
+        return await show_shop(None,uid,user_lang(uid),"pay")
     elif uid == ADMIN_ID:
         screens = {"orders": orders_screen, "questions": questions_screen, "leads": leads_screen,
-                   "accounts": accounts_screen, "buttons": buttons_screen, "details": pay_screen,
+                   "accounts": accounts_screen, "buttons": buttons_screen, "messages": editor_menu, "details": pay_screen,
                    "ai": ai_screen, "settings": lambda: (panel_text(), panel_kb())}
         screen = screens[key]()
     else:

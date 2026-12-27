@@ -289,7 +289,7 @@ def register(app, search, token, order, dashboard, public, open_screen, user_lan
                 result = dashboard(int(body["days"]))
             elif action == "manage":
                 key = body.get("screen")
-                if key not in ("orders", "questions", "leads", "accounts", "buttons", "settings", "details", "ai"):
+                if key not in ("orders", "questions", "leads", "accounts", "buttons", "messages", "settings", "details", "ai"):
                     raise web.HTTPBadRequest()
                 await open_screen(user.id, key)
                 result = dict(message="Раздел открыт в чате с ботом.")
