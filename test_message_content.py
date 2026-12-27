@@ -108,3 +108,66 @@ class Editor(unittest.IsolatedAsyncioTestCase):
         self.assertIn("123 <A>",view["text"])
         self.assertIn(b.pricing.service("landing","ru")["monthly"],
                       b.menu_doc("ru","item_landing",{"text":"Сайт"})["text"])
+
+    async def test_per_language_attachments(self):
+        async def click(action):
+            await b.on_content_button(NS(data="cms:"+action,answer=AsyncMock(),from_user=NS(id=123),
+                                         message=NS(chat=NS(id=123))))
+        async def tool(action):
+            await click(action+":"+b.editing[123]["token"])
+        async def attach(language, msg):
+            await click("open:menu:"+language)
+            await tool("media")
+            self.assertIn(b.tx.LANGS[language][1],self.bot.send_message.await_args.args[1])
+            await b.on_admin_message(msg)
+            await tool("save")
+
+        await attach("ru",incoming(photo=[NS(file_id="ru-picture")],caption="Привет"))
+        await attach("uz",incoming(video=NS(file_id="uz-film"),caption="Salom"))
+        self.assertIn("Фото",b.language_rows("menu")[0][0].text)
+        self.assertIn("Видео",b.language_rows("menu")[1][0].text)
+        self.assertTrue(all("Без вложения" in row[0].text for row in b.language_rows("prices")))
+
+        # Round-trip through the same pinned JSON read by startup.
+        data=json.dumps(b.memory,ensure_ascii=False).encode()
+        b.memory["messages"]={}
+        self.bot.get_chat.return_value=NS(pinned_message=NS(document=NS(file_name="memory.json"),message_id=9))
+        self.bot.download.side_effect=lambda document,destination:destination.write(data)
+        with patch.object(b,"memory_msg_id",0):
+            await b.load_memory()
+        self.bot.reset_mock()
+        await b.show_shop(None,456,"ru","menu")
+        await b.show_shop(None,457,"uz","menu")
+        await b.show_shop(None,458,"kk","menu")
+        self.assertEqual(self.bot.send_photo.await_args.args,(456,"ru-picture"))
+        self.assertEqual(self.bot.send_photo.await_args.kwargs["caption"],"Привет")
+        self.assertEqual(self.bot.send_video.await_args.args,(457,"uz-film"))
+        self.assertEqual(self.bot.send_video.await_args.kwargs["caption"],"Salom")
+        self.assertEqual(self.bot.send_message.await_args.args,(458,b.t("kk","welcome")))
+        await attach("ru",incoming(video=NS(file_id="ru-replacement")))
+        self.assertEqual(b.memory["messages"]["ru:menu"]["text"],"Привет")
+        self.assertEqual(b.memory["messages"]["ru:menu"]["file"],"ru-replacement")
+        await click("open:menu:ru")
+        await tool("detach")
+        await tool("save")
+        self.assertNotIn("file",b.memory["messages"]["ru:menu"])
+        self.assertEqual(b.memory["messages"]["uz:menu"]["file"],"uz-film")
+        await click("open:menu:ru")
+        await tool("reset")
+        await tool("save")
+        self.assertEqual(list(b.memory["messages"]),["uz:menu"])
+
+    async def test_stale_language_reply(self):
+        async def click(action):
+            await b.on_content_button(NS(data="cms:"+action,answer=AsyncMock(),from_user=NS(id=123),
+                                         message=NS(chat=NS(id=123))))
+        for index,lang in enumerate(b.tx.LANGS,1):
+            await click("open:menu:"+lang)
+            self.bot.send_message.return_value=NS(message_id=index)
+            await click("media:"+b.editing[123]["token"])
+        stale=incoming(photo=[NS(file_id="old")],reply_to_message=NS(message_id=1))
+        await b.on_admin_message(stale)
+        stale.answer.assert_awaited_once()
+        self.assertFalse(b.editing[123]["doc"])
+        self.assertFalse(b.memory["messages"])
+        self.assertIn(123,b.admin_input)

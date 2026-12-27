@@ -2457,6 +2457,15 @@ async def show_shop(msg,uid,lang,screen):
         await show(msg,uid,text,markup,edit=bool(msg and msg.text))
 
 
+def attachment_label(doc):
+    return {"photo":"📷 Фото", "video":"🎬 Видео"}.get(doc.get("kind"), "Без вложения")
+
+
+def language_rows(key):
+    return [[btn(f"{flag} {title} · {attachment_label(memory['messages'].get(lang+':'+key,{}))}",
+                 f"cms:open:{key}:{lang}")] for lang,(flag,title) in tx.LANGS.items()]
+
+
 async def preview_content(state):
     doc=state["doc"]
     token=state["token"]
@@ -2466,8 +2475,17 @@ async def preview_content(state):
     if doc.get("file"):
         rows.append([tool("Вернуть исходное вложение" if "case" in state else "Убрать вложение","detach")])
     rows.append([tool("Вернуть оригинал","reset"),tool("Отмена","stop")])
+    if "lang" in state:
+        flag,title=tx.LANGS[state["lang"]]
+        rows[0]=[tool("✏️ Изменить текст","text")]
+        rows.insert(1,[tool(f"📎 {flag} {title} · "+("Заменить фото или видео" if doc.get("file") else "Добавить фото или видео"),"media")])
     if doc!=state["original"]:
-        rows.append([tool("✅ Сохранить изменения","save")])
+        label="✅ Сохранить изменения"
+        if "lang" in state:
+            label=f"✅ Сохранить · {flag} {title}"
+        rows.append([tool(label,"save")])
+    elif "lang" in state:
+        rows.append([btn("🌐 Другой язык","cms:lang:"+state["key"])])
     if "case" in state:
         return await content.send(bot,ADMIN_ID,doc,state["default"],kb(*rows),
                                   state["number"],state["video"])
@@ -2498,6 +2516,8 @@ async def replace_preview(state,doc):
     # Rotate the token on every change so an old preview cannot save a newer draft.
     new={**state,"doc":doc,"token":secrets.token_hex(6)}
     await preview_content(new)
+    if editing.get(ADMIN_ID) is not state:
+        return
     editing[ADMIN_ID]=new
     admin_input.pop(ADMIN_ID,None)
 
@@ -2516,8 +2536,8 @@ async def on_content_button(cb: CallbackQuery):
         if action=="lang" and arg in EDIT_SCREENS:
             admin_input.pop(ADMIN_ID,None)
             editing.clear()
-            rows=[[btn(flag+" "+title,f"cms:open:{arg}:{lang}")] for lang,(flag,title) in tx.LANGS.items()]
-            return await bot.send_message(ADMIN_ID,EDIT_SCREENS[arg]+" · выберите язык",
+            rows=language_rows(arg)
+            return await bot.send_message(ADMIN_ID,EDIT_SCREENS[arg]+" · выберите язык\nУ каждого языка свои текст и вложение.",
                                           reply_markup=kb(*rows,[btn("Назад","cms:list:-")]))
         if action=="open":
             key,lang=arg.split(":")
@@ -2540,8 +2560,13 @@ async def on_content_button(cb: CallbackQuery):
                 prompt+=" Номер кейса добавится автоматически, без него оставьте до 1000 знаков."
             elif state["key"] not in ("menu","prices"):
                 prompt+=" Цены или реквизиты добавляются автоматически."
-            await bot.send_message(ADMIN_ID,prompt+" Для отмены откройте /admin.")
-            admin_input[ADMIN_ID]="content:"+action+":"+arg
+            if "lang" in state:
+                flag,title=tx.LANGS[state["lang"]]
+                prompt=f"{flag} {title} · {EDIT_SCREENS[state['key']]}\n"+prompt+" Другие языки не изменятся."
+            sent=await bot.send_message(ADMIN_ID,prompt+" Для отмены откройте /admin.")
+            if editing.get(ADMIN_ID) is state:
+                state["prompt_id"]=sent.message_id
+                admin_input[ADMIN_ID]="content:"+action+":"+arg
             return
         if action in ("detach","reset"):
             doc={} if action=="reset" else {k:v for k,v in state["doc"].items() if k not in ("file","kind")}
@@ -2564,8 +2589,10 @@ async def on_content_button(cb: CallbackQuery):
         mark_dirty()
         await save_memory()
         note="Сохранено." if not memory_dirty else "Применено. Запись в память будет повторена."
-        await bot.send_message(ADMIN_ID,note+" "+EDIT_SCREENS[state["key"]]+" · "+tx.LANGS[state["lang"]][1],
-                               reply_markup=kb([btn("Другие сообщения","cms:list:-")],HOME))
+        await bot.send_message(ADMIN_ID,note+" "+EDIT_SCREENS[state["key"]]+" · "+tx.LANGS[state["lang"]][1]
+                               +" · "+attachment_label(state["doc"]),
+                               reply_markup=kb([btn("🌐 Другой язык этого сообщения","cms:lang:"+state["key"])],
+                                               [btn("Другие сообщения","cms:list:-")],HOME))
     except ValueError as exc:
         await bot.send_message(ADMIN_ID,str(exc)[:190])
     except Exception:
@@ -2579,6 +2606,9 @@ async def receive_content(message,mode):
     if not state or state["token"]!=token:
         return await message.answer("Откройте редактор заново.")
     try:
+        reply=getattr(message,"reply_to_message",None)
+        if reply and reply.message_id!=state.get("prompt_id"):
+            raise ValueError("Ответ относится к другому сообщению. Пришлите файл или текст в ответ на последний запрос редактора.")
         if kind=="text" and not message.text:
             raise ValueError("Пришлите только текст.")
         if kind=="media" and not (message.photo or message.video):
