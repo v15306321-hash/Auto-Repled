@@ -18,6 +18,7 @@ else:
 import certifi
 import psycopg
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.exceptions import InvalidTag
 
 ROOT = Path(__file__).resolve().parent / "data"
 REQUIRED = {"state.json","autopilot.json","followups.json","outreach.json",
@@ -159,6 +160,60 @@ def stage(root):
     print("Verified",sid)
     return sid
 
+def update_layout(db,sid,checksum,blocks):
+    # A small authenticated index. Its digest binds it to the same commit as lf_blob.
+    if len(blocks)<2:
+        return
+    body=seal(sid,"layout",zlib.compress(json.dumps([checksum,blocks]).encode()))
+    db.execute("""INSERT INTO lf_layout VALUES (%s,%s)
+        ON CONFLICT(snapshot) DO UPDATE SET body=excluded.body""",(sid,body))
+    quota.record("upload",len(body)+96)
+
+
+def repair(db,sid,local,target,expected):
+    """Only reuse bytes verified against the locked manifest. Fall back to restore()."""
+    row=db.execute("SELECT body FROM lf_layout WHERE snapshot=%s",(sid,)).fetchone()
+    if not row:
+        return False
+    quota.record("snapshot",len(row[0])+96)
+    try:
+        checksum,hashes=json.loads(zlib.decompress(unpack(sid,"layout",row[0])))
+        if checksum!=expected or not isinstance(hashes,list) or not 1<len(hashes)<65536:
+            return False
+        missing={}
+        with local.open("rb") as f:
+            for i,h in enumerate(hashes):
+                if hashlib.sha256(f.readline(1048576)).hexdigest()!=h:
+                    missing[f"state.json:{i:06d}"]=h
+        if len(missing)>min(len(hashes)//2,512):
+            return False
+        with target.open("xb") as dest,local.open("rb") as src:
+            with db.cursor(name="repair_state",binary=True) as cur:
+                if missing:
+                    cur.itersize=8
+                    cur.execute("SELECT name,body FROM lf_blob WHERE snapshot=%s AND name=ANY(%s) ORDER BY name",
+                                (sid,list(missing)))
+                for i,h in enumerate(hashes):
+                    part=src.readline(1048576)
+                    name=f"state.json:{i:06d}"
+                    if name in missing:
+                        got,body=cur.fetchone()
+                        quota.record("snapshot",len(body)+64)
+                        if got!=name:
+                            raise ValueError("Unexpected block")
+                        part=zlib.decompress(unpack(sid,got,body))
+                    if hashlib.sha256(part).hexdigest()!=h:
+                        raise ValueError("Invalid state block")
+                    dest.write(part)
+        if digest(target)!=expected:
+            raise ValueError("Invalid state digest")
+        save_index(target,sid,expected,hashes)
+        return True
+    except (InvalidTag,OSError,ValueError,TypeError,zlib.error):
+        target.unlink(missing_ok=True)
+        return False
+
+
 def restore(sid,root,*,index=False,cache=None):
     root.mkdir(parents=True,exist_ok=True)
     if any(root.iterdir()):
@@ -177,6 +232,11 @@ def restore(sid,root,*,index=False,cache=None):
                     previous=index_path(local)
                     if previous.is_file() and not previous.is_symlink():
                         os.link(previous,index_path(root/name))
+                    manifest.pop(name)
+                elif (name=="state.json" and local.is_file() and not local.is_symlink() and index and
+                      os.getenv("LF_REPAIR")!="off" and
+                      db.execute("SELECT to_regclass('public.lf_layout')").fetchone()[0] and
+                      repair(db,sid,local,root/name,manifest[name])):
                     manifest.pop(name)
         blocks={}
         with db.cursor(name="restore_files",binary=True) as cur:
@@ -233,6 +293,8 @@ def checkpoint(path):
         if manifest.get(path.name)==h:
             return
         blocks=put(db,sid,path,state_hash=manifest.get(path.name))
+        if path.name=="state.json" and blocks and os.getenv("LF_REPAIR")!="off" and db.execute("SELECT to_regclass('public.lf_layout')").fetchone()[0]:
+            update_layout(db,sid,h,blocks)
         if digest(path)!=h:
             raise RuntimeError("Concurrent write")
         manifest[path.name]=h
@@ -292,4 +354,3 @@ if __name__=="__main__":
                 check()
                 os.chdir(work)
                 os.execv(sys.executable,[sys.executable,"autopilot.py"])
-

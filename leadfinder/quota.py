@@ -236,3 +236,22 @@ def admit():
         db.execute("INSERT INTO lf_runs(snapshot,day) VALUES(%s,%s)",(sid,today()))
         marker("started_day",today())
         marker("attempt",count+1)
+
+
+def search_limits(info, remaining=1):
+    """Split remaining search capacity across accounts, preserving the final 20%."""
+    limits={}
+    for k,r in info["resources"].items():
+        available=min(r["limit"],max(0,r["cap"]-r["month"]+r["day"]))
+        ceiling=available*.8
+        limits[k]=min(ceiling,r["day"]+max(0,ceiling-r["day"])/max(1,remaining))
+    return limits
+
+
+def search_full(limits=None):
+    if not os.getenv("LF_RUNTIME"):
+        return False
+    info=view()
+    caps=limits or search_limits(info)
+    return (info["pause"] or marker("pause")==today() or
+            any(r["day"]>=caps[k] for k,r in info["resources"].items()))

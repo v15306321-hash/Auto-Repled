@@ -1066,7 +1066,7 @@ async def reply(chat_id: int, conn_id: str):
     qualified = intent.specific(latest, previous)
     has_bot = intent.existing_bot(latest)
     if has_bot and product == "site":
-        system_prompt += "\nУ клиента уже есть бот. Предложи одну возможность сайта в дополнение к нему."
+        system_prompt += "\nУ клиента уже есть бот. Не придирайся к мелочам и не расспрашивай об устройстве. Предложи одну возможность сайта, только если понятна польза для продаж, брони или заявок. Иначе спроси о важной для него бизнес-цели."
     if lang == "en":
         system_prompt += "\nAnswer in English."
     if lang == "uz":
@@ -2079,6 +2079,7 @@ def panel_kb() -> InlineKeyboardMarkup:
         [pause],
         [btn("🎨 Кнопки меню клиента", "a:bt", BLUE)],
         [btn("📝 Сообщения и вложения", "cms:list:-", BLUE)],
+        [btn("🔎 Сайты и боты компаний", "audit:review:0")],
         [btn("👀 Меню глазами клиента", "s:menu", GREEN)],
     )
 
@@ -2312,6 +2313,64 @@ async def on_button_editor(cb: CallbackQuery, msg: Message | None, action: str, 
         await save_memory()
     await cb.answer(note)
     await show(msg, ADMIN_ID, *(screen(key) if screen else buttons_screen()))
+
+
+@dp.callback_query(F.data.startswith("audit:"))
+async def on_inspections(cb: CallbackQuery):
+    if (not ADMIN_ID or cb.from_user.id!=ADMIN_ID or not cb.message or
+            cb.message.chat.id!=ADMIN_ID or cb.message.chat.type!="private"):
+        await cb.answer("Нет доступа",show_alert=True)
+        return
+    if not store.enabled():
+        await cb.answer("Проверки доступны после запуска облачного поиска.",show_alert=True)
+        return
+    from leadfinder import inspections
+    parts=cb.data.split(":")
+    if (len(parts) not in (3,5) or parts[1] not in ("review","verified","visual")
+            or not parts[2].isdigit() or (len(parts)==5 and
+            (parts[3] not in ("verified","dismissed") or not re.fullmatch("[0-9a-f]{32}",parts[4])))):
+        await cb.answer("Откройте раздел заново.")
+        return
+    await cb.answer()
+    mode=parts[1]
+    try:
+        counts,items=await asyncio.to_thread(inspections.dashboard,mode,
+            parts[4] if len(parts)==5 else None,parts[3] if len(parts)==5 else None)
+    except Exception as exc:
+        logging.warning("Inspection screen unavailable (%s)",type(exc).__name__)
+        await show(cb.message,ADMIN_ID,"Проверки временно недоступны.",kb(HOME))
+        return
+    text=["<b>Сайты и боты · за 72 часа</b>",
+          f"Требуют проверки {counts.get('review',0)} · Подтверждено {counts.get('verified',0)}",
+          f"Бот ответил {counts.get('answered',0)} · Идёт проверка {counts.get('waiting',0)+counts.get('running',0)}",
+          f"Сайты открылись {counts.get('reachable',0)} · Уже знакомы {counts.get('existing',0)}",
+          f"Без вывода {counts.get('unknown',0)+counts.get('unchecked',0)} · Пропущено {counts.get('dismissed',0)}",
+          "Отметка не отправляет сообщения и не означает интерес клиента."]
+    rows=[[btn("Проверить","audit:review:0"),btn("Подтверждено","audit:verified:0")],
+          [btn("Открывающиеся сайты · оценить вручную","audit:visual:0")]]
+    if items:
+        i=int(parts[2])%len(items)
+        key,data,at=items[i]
+        is_bot=data["kind"]=="bot"
+        link="https://t.me/"+data["target"] if is_bot else data["target"]
+        text.extend(["",f"<b>{html.escape(data['company'])}</b> · {i+1}/{len(items)}",
+                     html.escape(data["source"])+" · "+at.strftime("%d.%m %H:%M"),
+                     html.escape(data.get("issue") or "Страница открылась. Проверьте с телефона путь от выбора услуги до заявки."),
+                     html.escape(data.get("page",link))])
+        if data.get("issue"):
+            text.append("Если сбой подтвердится, можно предложить восстановить приём заявок "+("в Telegram." if is_bot else "на сайте."))
+        if mode!="verified":
+            text.append("Убедитесь, что адрес принадлежит компании и сбой мешает реальной покупке или записи. Оформление и мелкие неудобства пропускаем.")
+        rows.append([btn("Канал",url="https://t.me/"+data["source"]),btn("Бот" if is_bot else "Сайт",url=link)])
+        prefix=f"audit:{mode}:{i}"
+        if mode!="verified":
+            rows.append([btn("Подтверждаю серьёзную проблему",prefix+":verified:"+key,GREEN)])
+        rows.append([btn("Пропустить",prefix+":dismissed:"+key)])
+        if len(items)>1:
+            rows.append([btn("← Назад",f"audit:{mode}:{(i-1)%len(items)}"),btn("Далее →",f"audit:{mode}:{(i+1)%len(items)}")])
+    else:
+        text.append("\nВ этом списке пока нет компаний.")
+    await show(cb.message,ADMIN_ID,"\n".join(text),kb(*rows,HOME))
 
 
 @dp.callback_query(F.data.startswith("a:"))

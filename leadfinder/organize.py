@@ -186,7 +186,7 @@ async def run(args) -> None:
     import os
     checks = bool(os.getenv("LF_EPOCH") and args.apply and args.every)
     if checks:
-        import bot_check
+        import bot_check,inspections
         print("LF customer check worker ready",flush=True)
     while True:
         if checks:
@@ -195,6 +195,7 @@ async def run(args) -> None:
             slot=f"{key.date()}-{key.hour//6}"
             if quota.marker("folders")==slot and not quota.marker("dirty"):
                 await bot_check.tick()
+                await inspections.tick()
                 await asyncio.sleep(10)
                 continue
             quota.marker("folders",slot)
@@ -224,6 +225,7 @@ async def run(args) -> None:
             until = asyncio.get_running_loop().time() + args.every * 60
             while asyncio.get_running_loop().time() < until:
                 await bot_check.tick()
+                await inspections.tick()
                 await asyncio.sleep(10)
         else:
             await asyncio.sleep(args.every * 60)

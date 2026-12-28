@@ -44,6 +44,15 @@ class Rules(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ops.amount(s)
 
+    def test_budget_split(self):
+        info=quota.view()
+        self.assertAlmostEqual(quota.search_limits(info,4)["render"],quota.DAILY["render"]*.2)
+        quota.record("upload",int(quota.DAILY["render"]*.8))
+        self.assertTrue(quota.search_full())
+        self.assertFalse(quota.paused())
+        info["resources"]["render"].update(day=40,month=quota.MONTH["render"]-10)
+        self.assertAlmostEqual(quota.search_limits(info,1)["render"],40)
+
     def test_cost_and_pause(self):
         self.assertEqual([quota.delay(n) for n in range(1,6)],[600,1800,3600,3600,3600])
         quota.record("upload",53000000)
@@ -122,6 +131,101 @@ class Database(unittest.TestCase):
                       niche="food",account="leadfinder",text="Привет",scheduled=True,venue="Тест")
         self.cash=dict(op="cash",kind="income",amount="120.75",customer=self.key.hex(),date=self.day,
                        source="outreach",service="Сайт",currency="USD",request=str(uuid.uuid4()))
+
+    def active_cloud(self):
+        sid=uuid.UUID(os.environ["LF_ID"])
+        epoch=uuid.uuid4()
+        env=patch.dict(os.environ,LF_EPOCH=str(epoch))
+        env.start()
+        self.addCleanup(env.stop)
+        with cloud.connect() as db:
+            db.execute("INSERT INTO lf_snapshot(id,active,epoch,manifest) VALUES(%s,true,%s,%s)",
+                       (sid,epoch,cloud.seal(sid,"manifest",b"{}")))
+        return sid
+
+    def test_inspection_limits_and_review(self):
+        from leadfinder import inspections as audit
+        self.active_cloud()
+        rows=[dict(channel=n,target=f"unique{n}bot",kind="bot") for n in range(6)]
+        audit.queue(rows,self.now.date())
+        audit.queue(rows,self.now.date())
+        jobs=[audit.claim() for i in range(6)]
+        self.assertEqual(sum(bool(job) for job in jobs),3)
+        jid,data=jobs[0]
+        audit.finish(jid,data,"review")
+        counts,items=audit.dashboard()
+        self.assertEqual(counts["limit"],3)
+        self.assertEqual(items[0][0],jid.hex)
+        counts,items=audit.dashboard("verified",jid.hex,"verified")
+        self.assertEqual(items[0][1]["target"],data["target"])
+        with cloud.connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM lf_reserved").fetchone()[0],0)
+            db.execute("UPDATE lf_inspection SET touched=now()-interval '30 minutes' WHERE status='running'")
+        self.assertIsNone(audit.claim())
+        self.assertEqual(audit.dashboard()[0]["unknown"],2)
+
+    def test_archive_verified_roundtrip_and_failure(self):
+        from types import SimpleNamespace
+        from leadfinder import cold
+        sid=self.active_cloud()
+        posts=[dict(date=(self.now-timedelta(days=120)).isoformat(),text="Доставка @testbot")]
+        state=SimpleNamespace(candidates=dict(a=dict(kind="channel",enriched=True,msgs=posts),
+                  b=dict(kind="channel",enriched=True,msgs=[dict(date=self.now.isoformat())])))
+        with patch.object(cold,"expand",side_effect=ValueError("test mismatch")):
+            self.assertEqual(cold.maintain(state),0)
+        self.assertEqual(state.candidates["a"]["msgs"],posts)
+        quota.marker("archived","")
+        self.assertEqual(cold.compact(state),1)
+        self.assertNotIn("archive",state.candidates["b"])
+        self.assertEqual(state.candidates["a"]["archive_handles"],["testbot"])
+        with cloud.connect() as db:
+            self.assertEqual(cold.expand(db,sid,state.candidates),dict(a=posts))
+
+    def test_repair_only_bad_blocks(self):
+        sid=self.active_cloud()
+        root=Path(os.environ["LF_RUNTIME"])
+        path=root/"state.json"
+        path.write_bytes(b"one\ntwo\nthree\nfour\n")
+        expected=cloud.digest(path)
+        with cloud.connect() as db:
+            blocks=cloud.put(db,sid,path,state_hash="old")
+            cloud.update_layout(db,sid,expected,blocks)
+            path.write_bytes(b"one\ntwo\nbroken\nfour\n")
+            db.execute("DELETE FROM lf_blob WHERE name='state.json:000000'")
+            self.assertTrue(cloud.repair(db,sid,path,root/"fixed",expected))
+            self.assertEqual(cloud.digest(root/"fixed"),expected)
+            db.execute("UPDATE lf_layout SET body=%s",(b"corrupt"*5,))
+            self.assertFalse(cloud.repair(db,sid,path,root/"bad",expected))
+            self.assertFalse((root/"bad").exists())
+
+    def test_greeting_last_slot_survives_uncertain_send(self):
+        import sys
+        from leadfinder import cloud_guard
+        self.active_cloud()
+        with patch.dict(sys.modules,cloud_store=cloud):
+            cloud_guard.reserve("greeting",123,day=self.day,occupied=29)
+            with self.assertRaises(cloud_guard.DayFull):
+                cloud_guard.reserve("greeting",456,day=self.day,occupied=29)
+            tomorrow=(self.now+timedelta(days=1)).date().isoformat()
+            with self.assertRaises(cloud_guard.AlreadyReserved):
+                cloud_guard.reserve("greeting",123,day=tomorrow)
+            cloud_guard.reserve("greeting",456,day=tomorrow)
+
+    def test_album_cache_after_restart(self):
+        import demo_library as demo
+        with cloud.connect() as db:
+            db.execute("""CREATE TABLE lf_demo_video(edition text,niche text,position integer,digest text)""")
+            for n in (1,2,3):
+                db.execute("INSERT INTO lf_demo_video VALUES(%s,'food',%s,%s)",(demo.VERSION,n,str(n)))
+        tag,ids=demo.lookup(88,"food")
+        self.assertIsNone(ids)
+        demo.persist(tag,["abc","xyz","rst"])
+        demo._cache.clear()
+        self.assertEqual(demo.lookup(88,"food")[1],["abc","xyz","rst"])
+        self.assertIsNone(demo.lookup(89,"food")[1])
+        with cloud.connect() as db:
+            db.execute("UPDATE lf_demo_video SET digest='replaced' WHERE position=2")
+        self.assertIsNone(demo.lookup(88,"food")[1])
 
     def test_funnel_cash_and_follow(self):
         with cloud.connect() as db:

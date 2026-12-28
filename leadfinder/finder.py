@@ -58,6 +58,17 @@ MAX_TRANSIENT_IN_A_ROW = 10
 READ_TIMEOUT = 180
 
 
+class SearchBudget(Exception):
+    """Only finish the current account, never bypass a hard pause."""
+
+
+def budget_check(state):
+    if getattr(state,"limits",None):
+        import quota
+        if quota.search_full(state.limits):
+            raise SearchBudget()
+
+
 class FloodTooLong(Exception):
     """Telegram просит подождать слишком долго: сохраняем прогресс и останавливаемся."""
 
@@ -215,6 +226,9 @@ def add_channel(state: State, ch, query: str, niche: str, city: str | None) -> i
             # New channels must use the same disk-backed message storage as restored ones.
             from cloud_state import Candidate
             c = state.candidates[key] = Candidate(c, state.spool)
+    if c.get("archive") and not c.get("msgs") and not c.get("error"):
+        # Rediscovery schedules a fresh read on the owning account, never a blind greeting.
+        c["enriched"]=False
     if query not in c["found_via"]:
         c["found_via"].append(query)
     if niche not in c["niches"]:
@@ -319,6 +333,7 @@ async def discover(client, state: State, queries, with_accounts: bool = True) ->
     if live:
         import priority
     for i, (q, niche, city) in enumerate(todo, 1):
+        budget_check(state)
         topic_id = None
         if live:
             if (i-1) % 5 == 0 or i == len(todo):
@@ -424,6 +439,8 @@ async def enrich_channel(client, c: dict) -> None:
         raw = [m for m in raw if getattr(getattr(m, "from_id", None), "channel_id", None) == c["id"]
                and not getattr(m, "fwd_from", None)]
     c["msgs"] = [d for d in (msg_to_dict(m) for m in raw if getattr(m, "date", None)) if d]
+    if c.get("archive"):
+        c["previous_archive"]=c.pop("archive")
     await logo_hint(client, c)
     c["enriched"] = True
 
@@ -462,6 +479,7 @@ async def enrich_pending(client, state: State, channel_limit: int, account_limit
     log.info("Проверяю каналов: %d, аккаунтов: %d", len(channels), len(accounts))
     failures = 0
     for i, c in enumerate(todo, 1):
+        budget_check(state)
         try:
             if c["kind"] == "channel":
                 await enrich_channel(client, c)
@@ -510,6 +528,7 @@ async def snowball(client, state: State, niches: list[str], limit: int, account:
                 seeds.append(c)
     added = 0
     for c in seeds[:limit]:
+        budget_check(state)
         try:
             res = await tg_call(client, functions.channels.GetChannelRecommendationsRequest(
                 channel=types.InputChannel(c["id"], c["access_hash"])))
@@ -592,6 +611,9 @@ async def cmd_run(args) -> None:
                            args.max_queries or config.SEARCH_QUERIES_PER_RUN)
     import daily
     day = os.getenv("LF_SEARCH_DAY")
+    if day and os.getenv("LF_EPOCH"):
+        import cold
+        cold.maintain(state)
     batch = daily.begin(state, day, sessions, build_queries(cities, niches),
                         args.max_queries or config.SEARCH_QUERIES_PER_RUN) if day else None
     if batch:
@@ -611,6 +633,13 @@ async def cmd_run(args) -> None:
         if row and not daily.eligible(row):
             continue
         state.progress = row
+        if batch and os.getenv("LF_RUNTIME"):
+            import quota
+            left=sum(v["status"] not in ("done","budget","wait") for v in batch["rows"].values())
+            state.limits=quota.search_limits(quota.view(), left)
+            if quota.search_full(state.limits):
+                row.update(status="budget",ended=daily.now().isoformat())
+                continue
         client = make_client(name)
         try:
             await client.connect()
@@ -648,6 +677,9 @@ async def cmd_run(args) -> None:
                 row["status"] = "done"
             else:
                 fsutil.write_text_atomic(DATA / "last_search.json", json.dumps({"accounts": used}))
+        except SearchBudget:
+            row["status"]="budget"
+            log.info("%s: часть ресурсов оставлена для следующих этапов",name)
         except FloodTooLong as e:
             if row:
                 daily.pause(row, e.seconds)
@@ -673,6 +705,8 @@ async def cmd_run(args) -> None:
                 log.warning("Аккаунт %s: не удалось отключиться (%s)", name, type(e).__name__)
     if batch:
         result = daily.finish(batch)
+        if any(v["status"]=="budget" for v in batch["rows"].values()):
+            state.save(force=True)
         if os.getenv("LF_EPOCH"):
             import priority
             choice = priority.poll(batch)

@@ -69,6 +69,7 @@ async def supervise(workspace):
             script=Path(__file__).resolve().parent/"leadfinder"/"cloud_store.py"
             env={k:v for k,v in os.environ.items() if k.startswith("LF_") or
                  k in {"TG_API_ID","TG_API_HASH","PATH","HOME","LANG","VIRTUAL_ENV","LD_LIBRARY_PATH"}}
+            env["LF_SELF_BOT"]=os.environ.get("BOT_TOKEN","").partition(":")[0] if ":" in os.environ.get("BOT_TOKEN","") else ""
             env["TMPDIR"]=workspace
             env["LF_CACHE"]=str(Path(workspace)/"current")
             child=await asyncio.create_subprocess_exec(sys.executable,"-u",str(script),"worker",

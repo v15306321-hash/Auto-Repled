@@ -11,7 +11,11 @@ class AlreadyReserved(RuntimeError):
     pass
 
 
-def reserve(kind, *args):
+class DayFull(RuntimeError):
+    pass
+
+
+def reserve(kind, *args, day=None, occupied=0, limit=30):
     if not os.getenv("LF_EPOCH"):
         return
     import hmac
@@ -20,6 +24,18 @@ def reserve(kind, *args):
     tag=hmac.digest(bytes.fromhex(os.environ["LF_KEY"]),repr((kind,*args)).encode(),"sha256")
     with connect() as db:
         active(db,sid,epoch)
+        if kind=="greeting" and day:
+            # Reservations include ambiguous Telegram results. Never free one on timeout.
+            db.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",("lf-greeting:"+day,))
+            count=db.execute("SELECT count(*) FROM lf_greeting_budget WHERE day=%s",(day,)).fetchone()[0]
+            if count>=min(30,limit):
+                raise DayFull()
+            for offset in range(count,occupied):
+                legacy=hmac.digest(bytes.fromhex(os.environ["LF_KEY"]),f"{day}:{offset}".encode(),"sha256")
+                db.execute("INSERT INTO lf_greeting_budget VALUES(%s,%s) ON CONFLICT DO NOTHING",(day,legacy))
+            if occupied>=min(30,limit):
+                raise DayFull()
+            db.execute("INSERT INTO lf_greeting_budget VALUES(%s,%s) ON CONFLICT DO NOTHING",(day,tag))
         if not db.execute("INSERT INTO lf_reserved(tag) VALUES (%s) ON CONFLICT DO NOTHING RETURNING tag",
                           (tag,)).fetchone():
             raise AlreadyReserved("Delivery already reserved; review Telegram before retrying")

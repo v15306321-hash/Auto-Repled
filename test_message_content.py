@@ -11,7 +11,7 @@ from aiogram.methods import SendMessage
 import message_content as mc
 
 with patch.dict(os.environ, BOT_TOKEN="12345:dummy", BASE_URL="https://test.invalid",
-                ADMIN_ID="123", GEMINI_API_KEY="dummy"):
+                ADMIN_ID="123", CLIENT_STATS_EXCLUDE="123,456", GEMINI_API_KEY="dummy"):
     import bot as b
 
 

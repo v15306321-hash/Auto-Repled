@@ -68,7 +68,7 @@ def source_for(data):
     with open("data/state.json","rb") as f:
         for _,c in ijson.kvitems(f,"candidates",use_float=True):
             if c.get("kind")=="channel" and c.get("title")==r.get("venue") and c.get("username"):
-                contacts = handles(c.get("about") or "")
+                contacts = handles(c.get("about") or "") | set(c.get("archive_handles",[]))
                 for msg in c.get("msgs") or []:
                     if not msg.get("fwd"):
                         contacts.update(handles(msg.get("text")))
@@ -152,6 +152,14 @@ async def review(client,data):
     return "answered" if answers else "silent"
 
 
+async def start_verified_bot(client,peer):
+    """Only send a plain /start to a verified bot after the caller reserved the check."""
+    if (not isinstance(peer,types.User) or not peer.bot or peer.deleted or peer.scam or peer.fake
+            or not peer.username or peer.username.lower() in SYSTEM):
+        raise ValueError("Unverified bot")
+    return await client.send_message(peer,"/start")
+
+
 async def start(client,jid,key,data):
     name = await evidence(client,data)
     if not name:
@@ -168,7 +176,7 @@ async def start(client,jid,key,data):
     # A durable reservation survives an interrupted send. Never retry an uncertain /start.
     cloud_guard.reserve("client-bot-check",peer.id,int(time.time()//86400))
     cloud_guard.guard()
-    msg = await client.send_message(peer,"/start")
+    msg = await start_verified_bot(client,peer)
     data.update(start_id=msg.id,start_at=msg.date.timestamp())
     store.update(jid,key,data,"waiting",max(1,data["start_at"]+600-time.time()))
     return "waiting"

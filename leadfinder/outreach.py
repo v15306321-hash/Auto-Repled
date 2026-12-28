@@ -450,9 +450,20 @@ async def _deliver(client, item: dict, st: OutreachState, now: datetime,
             text, counters["uz"] = rules.next_uz_greeting(counters["uz"])
         else:
             text, counters["ru"] = rules.next_greeting(counters["ru"], rules.local_hour(at or now, item.get("country")))
-        from cloud_guard import reserve, AlreadyReserved
+        from cloud_guard import reserve, AlreadyReserved, DayFull
         try:
-            reserve("greeting", getattr(entity, "id", chosen))
+            if os.getenv("LF_EPOCH"):
+                import quota
+                if quota.paused():
+                    return "blocked"
+                occupied=sum(r.get("date")==today for r in st.sent.values())
+                reserve("greeting",getattr(entity,"id",chosen),day=today,occupied=occupied,
+                        limit=getattr(st,"daily_limit",30))
+            else:
+                reserve("greeting",getattr(entity,"id",chosen))
+        except DayFull:
+            log.info("Свободных мест на сегодня нет, включая неподтверждённые операции")
+            return "blocked"
         except AlreadyReserved:
             st.skipped[item["id"]] = {"recipient": chosen, "reason": "контакт зарезервирован", "date": today}
             return "skipped"
@@ -568,7 +579,7 @@ def plan_slots(items: list[dict], accounts: list[str], counts: dict, now: dateti
                limit: int, rng=random, occupied=None) -> list[tuple[datetime, str, dict]]:
     """Расписание: (время, аккаунт, лид). Дневной лимит достаётся лидам по порядку списка (лучшие
     первыми), а время каждому подбирается в окне его категории. Не больше limit в день на аккаунт,
-    между сообщениями одного аккаунта пауза GAP_SECONDS."""
+    всего до 30 в день, между сообщениями одного аккаунта пауза GAP_SECONDS."""
     left = list(items)
     used = dict(counts)
     busy = {a: list((occupied or {}).get(a, [])) for a in accounts}
@@ -576,7 +587,10 @@ def plan_slots(items: list[dict], accounts: list[str], counts: dict, now: dateti
     for day in range(days):
         date = now + timedelta(days=day)
         key = date.date().isoformat()
+        booked=sum(n for (_,d),n in used.items() if d==key)
         for item in list(left):
+            if booked>=30:
+                break
             able = sorted((a for a in accounts if used.get((a, key), 0) < limit),
                           key=lambda a: used.get((a, key), 0))
             if not able:
@@ -591,6 +605,7 @@ def plan_slots(items: list[dict], accounts: list[str], counts: dict, now: dateti
             for acc in able:
                 at = free_time(busy[acc], first, rng)
                 if at < finish and at.date() == date.date():
+                    booked+=1
                     slots.append((at, acc, item))
                     busy[acc].append(at)
                     used[(acc, key)] = used.get((acc, key), 0) + 1
@@ -630,6 +645,7 @@ async def cmd_schedule(args) -> None:
     state = finder.State(DATA / "state.json").load()
     st = OutreachState(DATA / "outreach.json").load()
     items, stats = _args_plan(args, state, st)
+    st.daily_limit=args.daily_limit
     items = sorted(items + stats["phone_only"], key=lambda x: x.get("reserve",False))
     accounts = finder.session_names(args.accounts)
     now = datetime.now(rules.TASHKENT)
@@ -639,7 +655,15 @@ async def cmd_schedule(args) -> None:
             log.warning("Аккаунт %s на паузе после ограничения Telegram до %s. Снять раньше: python outreach.py resume",
                         acc, until)
             accounts.remove(acc)
-    slots = plan_slots(items, accounts, account_counts(st), now, args.days, args.daily_limit,
+    counts=account_counts(st)
+    if os.getenv("LF_EPOCH") and args.send:
+        import cloud_store
+        with cloud_store.connect() as db:
+            reserved=db.execute("""SELECT day,count(*) FROM lf_greeting_budget WHERE day>=%s
+                AND day<%s GROUP BY day""",(now.date(),now.date()+timedelta(days=args.days)))
+            for day,n in reserved:
+                counts["unconfirmed",day.isoformat()]=max(0,n-st.sent_on(day.isoformat()))
+    slots = plan_slots(items, accounts, counts, now, args.days, args.daily_limit,
                        occupied=booked_times(st))
     log.info("Русскоязычных в очереди: %d (отсеяно не на русском: %d). В расписание на %d дн.: %d",
              len(items), stats["not_russian"], args.days, len(slots))
@@ -718,6 +742,12 @@ async def cmd_schedule(args) -> None:
             await client.disconnect()
     save_funnel(st, stats, items, now.date(), args.daily_limit)
     log.info("Поставлено в отложенные: %d", total)
+    if os.getenv("LF_EPOCH") and not broken:
+        try:
+            import inspections
+            await asyncio.to_thread(inspections.prepare,state.candidates,st,load_skip())
+        except Exception as exc:
+            log.warning("Проверка дополнительных источников отложена (%s)",type(exc).__name__)
     if broken and not total:                      # пусть автопилот увидит неудачу, повторит и предупредит
         sys.exit(f"Приветствия не поставлены, проверьте вход и связь: {', '.join(broken)}")
 

@@ -32,3 +32,22 @@ CREATE TABLE IF NOT EXISTS lf_case(
  slot date UNIQUE, number integer UNIQUE, posted_id bigint);
 CREATE INDEX IF NOT EXISTS lf_case_day ON lf_case(created);
 CREATE TABLE IF NOT EXISTS lf_case_calls(day date PRIMARY KEY, n int NOT NULL);
+
+-- Owner-only audit, durable media references and bounded cold storage.
+CREATE TABLE IF NOT EXISTS lf_album_cache (
+ tag text PRIMARY KEY, body bytea NOT NULL);
+CREATE TABLE IF NOT EXISTS lf_history (
+ snapshot uuid NOT NULL, tag text NOT NULL, body bytea NOT NULL,
+ PRIMARY KEY(snapshot,tag));
+CREATE TABLE IF NOT EXISTS lf_layout (
+ snapshot uuid PRIMARY KEY, body bytea NOT NULL);
+CREATE TABLE IF NOT EXISTS lf_greeting_budget (
+ day date NOT NULL, peer bytea NOT NULL, PRIMARY KEY(day,peer));
+CREATE TABLE IF NOT EXISTS lf_inspection (
+ id uuid PRIMARY KEY, source bytea NOT NULL, target bytea NOT NULL, kind text NOT NULL,
+ created date NOT NULL, status text NOT NULL, payload bytea NOT NULL,
+ due timestamptz, touched timestamptz DEFAULT now() NOT NULL,
+ UNIQUE(kind,source,target));
+CREATE INDEX IF NOT EXISTS lf_inspection_due ON lf_inspection(status,due);
+CREATE TABLE IF NOT EXISTS lf_inspection_budget (
+ day date,kind text,n integer NOT NULL, PRIMARY KEY(day,kind));

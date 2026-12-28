@@ -142,9 +142,9 @@ def fallback(lang, action, niche, has_bot):
         }[lang]
     if has_bot:
         return {
-            "ru":"Можно оставить ваш бот для общения, а на сайте показать предложение и направлять в бот уже с выбранной услугой или товаром. Что сейчас чаще всего спрашивают клиенты?",
-            "en":"A website could help visitors choose what they need before they contact your existing bot. What do customers ask about most?",
-            "uz":"Saytda mijoz avval kerakli variantni tanlab, keyin mavjud botingizga o‘tishi mumkin. Mijozlar ko‘proq nima haqida so‘rashadi?",
+            "ru":"Если вам важно получать заявки из поиска, сайт может привести в ваш бот людей, которые ещё не знают о компании. Вам сейчас интереснее привлекать новых покупателей или увеличить долю заказов среди тех, кто уже обращается?",
+            "en":"A website could bring people who find you through search to your existing bot. Would new enquiries help more, or would you like more orders from existing enquiries?",
+            "uz":"Sayt qidiruvdan kelgan yangi mijozlarni mavjud botingizga yo‘naltirishi mumkin. Hozir yangi mijoz topish muhimroqmi yoki mavjud murojaatlardan ko‘proq buyurtma olishmi?",
         }[lang]
     return {
         "ru":"Я Влад, делаю сайты и Telegram-ботов для бизнеса. Как сейчас клиенты узнают о ваших предложениях и оставляют заявки?",

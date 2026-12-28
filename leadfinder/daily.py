@@ -37,7 +37,7 @@ def begin(state, day, names, catalog, limit):
     return state.daily
 
 def eligible(row):
-    if row["status"] == "done":
+    if row["status"] in ("done","budget"):
         return False
     if row["until"] and datetime.fromisoformat(row["until"]) > now():
         row["status"] = "wait"
@@ -51,9 +51,9 @@ def pause(row, seconds):
 
 def finish(batch):
     rows = batch["rows"]
-    if not rows or any(r["status"] not in ("done","wait") for r in rows.values()):
+    if not rows or any(r["status"] not in ("done","wait","budget") for r in rows.values()):
         raise RuntimeError("Unfinished search")
-    if not any(r["status"] == "done" or r["done"] for r in rows.values()):
+    if not any(r["status"] in ("done","budget") or r["done"] for r in rows.values()):
         raise RuntimeError("No account completed any work")
     return dict(day=batch["day"], started=batch["started"], ended=now().isoformat(),
                 refresh=batch["refresh"], accounts=[n for n,r in rows.items() if r["status"]=="done"],

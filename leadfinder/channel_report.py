@@ -27,9 +27,13 @@ def summary(data, day, users, phones):
     total = sum(r["planned"] for r in rows.values())
     lines = [f"📊 Поиск за {day} · Ташкент", f'{clock(data["started"])} — {clock(data["ended"])}',
              ("Повторная проверка" if data["refresh"] else "Новые запросы") + f" · {done}/{total}"]
+    if any(r["status"]=="budget" for r in rows.values()):
+        lines.append("Дневной поиск закрыт досрочно. Оставлен резерв на отчёт и приветствия.")
     for name, r in rows.items():
         if r["status"] == "done" and r["done"] == r["planned"]:
             status = "готово" if r["planned"] else "нет запросов"
+        elif r["status"] == "budget":
+            status = "сокращено по бюджету" if r["done"] else "нет бюджета на новые запросы"
         elif r["status"] == "wait" and r["until"]:
             status = "пауза Telegram до " + clock(r["until"])
         else:

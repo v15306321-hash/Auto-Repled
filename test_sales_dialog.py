@@ -18,7 +18,14 @@ class Dialogue(unittest.IsolatedAsyncioTestCase):
         self.api.id = 45890
         bot.demo_library._cache.clear()
         self.api.send_media_group.return_value = [NS(video=NS(file_id=str(i))) for i in range(3)]
-        self.loader = patch.object(bot.demo_library,"load",return_value=["aaa","bbb","ccc"])
+        no_database=patch.object(bot.demo_library,"lookup",return_value=("test",None))
+        no_database.start()
+        self.addCleanup(no_database.stop)
+        no_write=patch.object(bot.demo_library,"persist")
+        no_write.start()
+        self.addCleanup(no_write.stop)
+        files=[bot.demo_library.BufferedInputFile(str(n).encode(),filename=f"{n}.mp4") for n in range(3)]
+        self.loader = patch.object(bot.demo_library,"load",return_value=files)
         self.mock_load = self.loader.start()
         self.addCleanup(self.loader.stop)
         fixtures = dict(memory={}, history=defaultdict(lambda:deque(maxlen=20)), bot=self.api,
@@ -48,6 +55,44 @@ class Dialogue(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(all(m.supports_streaming for m in group["media"]))
             return [group["media"][0].caption]
         return [x.args[1] for x in self.api.send_message.await_args_list[start:] if x.args[0]==self.cid]
+
+    async def test_album_invalid_id_retries_only_explicit_rejection(self):
+        from aiogram.exceptions import TelegramBadRequest
+        from aiogram.methods import SendMediaGroup
+        demo=self.b.demo_library
+        bad=TelegramBadRequest(method=SendMediaGroup.model_construct(),message="wrong file identifier")
+        demo._cache[(self.api.id,demo.VERSION,"food")]=["a","b","c"]
+        self.api.send_media_group.side_effect=[bad,self.api.send_media_group.return_value]
+        self.assertTrue(await demo.send(self.api,"biz",self.cid,"food","Видео",lambda:True))
+        self.assertEqual(self.api.send_media_group.await_count,2)
+        self.mock_load.assert_called_once()
+        self.api.send_media_group.side_effect=TimeoutError()
+        with self.assertRaises(TimeoutError):
+            await demo.send(self.api,"biz",self.cid,"food","Видео",lambda:True)
+        self.assertEqual(self.api.send_media_group.await_count,3)
+
+    async def test_inspection_only_owner_in_private(self):
+        from leadfinder import inspections
+        chat=NS(type="private",id=123)
+        cb=NS(message=NS(chat=chat),from_user=NS(id=456),data="audit:review:0",answer=AsyncMock())
+        item=("a"*32,dict(company="<Кафе>",source="testcafe",target="testcafebot",kind="bot",
+                           issue="Проверить приём заявок"),inspections.datetime.now())
+        with patch.object(self.b,"ADMIN_ID",123),patch.object(self.b.store,"enabled",return_value=True), \
+                patch.object(inspections,"dashboard",return_value=({},[item])) as db, \
+                patch.object(self.b,"show",new_callable=AsyncMock) as show:
+            await self.b.on_inspections(cb)
+            cb.from_user.id=123
+            chat.type="group"
+            await self.b.on_inspections(cb)
+            db.assert_not_called()
+            chat.type="private"
+            await self.b.on_inspections(cb)
+            args=show.await_args.args
+            self.assertIn("&lt;Кафе&gt;",args[2])
+            for row in args[3].inline_keyboard:
+                for btn in row:
+                    self.assertLessEqual(len((btn.callback_data or "").encode()),64)
+            self.api.send_message.assert_not_called()
 
     async def test_name_does_not_imply_location(self):
         self.h.append(dict(role="assistant",content="Здравствуйте"))

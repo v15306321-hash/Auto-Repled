@@ -87,7 +87,7 @@ def sync(batch):
     sid,epoch=store.identity()
     info = dict(counts=batch.get("topics",{}),
                 remaining=sum(len(r["tasks"])-r["done"] for r in batch["rows"].values()
-                              if r["status"] not in ("done","wait")))
+                              if r["status"] not in ("done","wait","budget")))
     with store.connect() as db:
         store.active(db,sid,epoch)
         return db.execute("""INSERT INTO lf_daily_topic(snapshot,day,progress) VALUES(%s,%s,%s::jsonb)
