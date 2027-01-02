@@ -8,7 +8,8 @@ import mailing_panel as mail
 
 CLIENT_KEYS = ("new_chats", "msg_in", "replies", "failures", "leads", "orders", "paid",
                "price_views", "pay_views", "questions", "bot_users")
-STATES = {"pending", "running", "wait", "retry", "done", "failed", "error"}
+STATES = {"pending", "running", "wait", "retry", "done", "failed", "error", "budget"}
+SOURCE_STATES = {"reserved", "already_reserved", "monthly_repeat", "reservation_error", "budget", "api_error", "telegram_wait", "telegram_error", "done"}
 
 
 def numbers(row, keys):
@@ -54,6 +55,9 @@ def aggregate(files, clients, now):
                 a["status"] = row["status"]
             accounts[row["name"]] = a
         current["accounts"] = accounts
+        source = files.get("last_search.json", {}).get("2gis")
+        if isinstance(source, dict) and source.get("status") in SOURCE_STATES:
+            current["source_2gis"] = dict(numbers(source, ("requests", "lookup_attempts", "added")), status=source["status"])
     if report["channelDay"] == today:
         current["channel"] = numbers(report, ("parts","published","leads"))
     if report["funnel"] is not None:

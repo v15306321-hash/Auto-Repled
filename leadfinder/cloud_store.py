@@ -331,7 +331,9 @@ if __name__=="__main__":
             for src in ROOT.parent.glob("*.py"):
                 shutil.copyfile(src,work/src.name)
             if mode=="live":
+                print("LF worker admission starting",flush=True)
                 quota.admit()
+                print("LF worker admitted",flush=True)
                 claim(sid)
             cache=Path(os.environ["LF_CACHE"]) if mode=="live" and os.getenv("LF_CACHE") else None
             restore(sid,work/"data",index=mode=="live",cache=cache)

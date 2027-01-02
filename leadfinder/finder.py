@@ -662,6 +662,11 @@ async def cmd_run(args) -> None:
             known = set(state.candidates)
             try:
                 await discover(client, state, share, with_accounts=not args.no_accounts)
+                if batch and os.getenv("LF_EPOCH"):
+                    import source_2gis
+                    await source_2gis.discover(client, state, batch, cities, niches,
+                                                finder=sys.modules[__name__],
+                                                with_accounts=not args.no_accounts)
                 mark_owner(state, known, name)
                 await enrich_pending(client, state, args.max_channels,
                                      0 if args.no_accounts else args.max_accounts, name)
@@ -711,6 +716,8 @@ async def cmd_run(args) -> None:
             import priority
             choice = priority.poll(batch)
             result["topic"] = priority.describe(choice, {"counts":batch.get("topics",{})})
+        if batch.get("2gis"):
+            result["2gis"] = batch["2gis"]
         do_report(state, niches, cities, args)
         fsutil.write_text_atomic(DATA / "last_search.json", json.dumps(result))
         return

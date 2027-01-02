@@ -2978,7 +2978,10 @@ def main():
     dp.shutdown.register(on_shutdown)
     app = web.Application()
     app.cleanup_ctx.append(pricing.rate_updates)
-    if os.getenv("LF_MODE") in ("verify", "live"):
+    mode = os.getenv("LF_MODE", "unset")
+    safe_mode = mode if mode in ("off", "verify", "live", "unset") else "invalid"
+    logging.info("LF startup mode=%s", safe_mode)
+    if mode in ("verify", "live"):
         import cloud_supervisor
         app.cleanup_ctx.append(cloud_supervisor.lifecycle)
     case_review.register(app,reviews,case_editor)

@@ -56,11 +56,18 @@ def failed_attempt():
 
 async def supervise(workspace):
     mode=os.environ["LF_MODE"]
+    logging.info("LF worker supervisor started (%s)", mode)
+    reported_pause = None
     while True:
         child=None
-        if quota.blocked() or quota.marker("stop")==quota.today():
+        reason = "monthly quota" if quota.blocked() else ("daily restart cap" if quota.marker("stop")==quota.today() else None)
+        if reason:
+            if reason != reported_pause:
+                logging.info("LF worker waiting: %s", reason)
+                reported_pause = reason
             await asyncio.sleep(60)
             continue
+        reported_pause = None
         await asyncio.sleep(max(0,float(quota.marker("defer") or 0)-time.time()))
         try:
             if mode=="live":
