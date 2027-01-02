@@ -347,7 +347,17 @@ if __name__=="__main__":
                 shutil.copyfile(src,work/src.name)
             if mode=="live":
                 print("LF worker admission starting",flush=True)
-                quota.admit()
+                while True:
+                    try:
+                        quota.admit()
+                        break
+                    except RuntimeError as exc:
+                        if str(exc)!="Restart cooldown":
+                            raise
+                        import time
+                        seconds=max(1,int(quota.marker("defer"))-int(time.time()))
+                        print("LF worker cooldown seconds",seconds,flush=True)
+                        time.sleep(seconds)
                 print("LF worker admitted",flush=True)
                 claim(sid)
             cache=Path(os.environ["LF_CACHE"]) if mode=="live" and os.getenv("LF_CACHE") else None
@@ -377,7 +387,7 @@ if __name__=="__main__":
                 print("LF dry run OK",flush=True)
             elif mode=="live":
                 check()
-                subprocess.run([sys.executable,"cloud_guard.py"],cwd=work,check=True,timeout=210)
-                check()
+                # Replace the restore process instead of holding two Python
+                # runtimes and two copies of the DB driver during preflight.
                 os.chdir(work)
-                os.execv(sys.executable,[sys.executable,"autopilot.py"])
+                os.execv(sys.executable,[sys.executable,"-u","cloud_guard.py","--launch"])

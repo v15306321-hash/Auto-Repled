@@ -299,3 +299,19 @@ class Guards(unittest.TestCase):
             with tempfile.TemporaryDirectory() as synced, patch.dict(os.environ,{"LF_RUNTIME":synced}):
                 quota.sync(MeterDB({"snapshot":146524068}))
                 self.assertEqual(quota.view()["resources"]["neon"]["day"],146524068)
+
+    def test_memory_guard_uses_single_container_working_set(self):
+        with tempfile.TemporaryDirectory() as path:
+            root=Path(path)
+            (root/"memory.max").write_text("536870912")
+            (root/"memory.current").write_text("441000000")
+            (root/"memory.stat").write_text("inactive_file 21000000\n")
+            self.assertEqual(quota.working_memory(root,root),(420000000,"cgroup"))
+            (root/"memory.max").write_text("max")
+            for i in ("1","2"):
+                (root/i).mkdir()
+                (root/i/"smaps_rollup").write_text("Pss: 120000 kB\n")
+                (root/i/"status").write_text("VmRSS: 230000 kB\n")
+            self.assertEqual(quota.working_memory(root,root),(240000*1024,"pss"))
+            (root/"2"/"smaps_rollup").unlink()
+            self.assertEqual(quota.working_memory(root,root),(350000*1024,"rss-fallback"))

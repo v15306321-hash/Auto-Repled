@@ -107,6 +107,33 @@ def connection():
     record("connections",5000)
 
 
+def working_memory(cgroup=Path("/sys/fs/cgroup"),proc=Path("/proc")):
+    """Use container working set, not shared library pages times N processes."""
+    try:
+        cap=int((cgroup/"memory.max").read_text())
+        current=int((cgroup/"memory.current").read_text())
+        stats=dict(line.split() for line in (cgroup/"memory.stat").read_text().splitlines())
+        inactive=int(stats["inactive_file"])
+        if 0<cap<=1024**3 and 0<=inactive<current:
+            return current-inactive, "cgroup"
+    except (OSError,KeyError,ValueError):
+        pass
+    total=0
+    source="pss"
+    for folder in proc.glob("[0-9]*"):
+        try:
+            pss=next(s for s in (folder/"smaps_rollup").read_text().splitlines() if s.startswith("Pss:"))
+            total+=int(pss.split()[1])*1024
+        except (OSError,StopIteration,ValueError,IndexError):
+            try:
+                status=(folder/"status").read_text().splitlines()
+                total+=sum(int(s.split()[1])*1024 for s in status if s.startswith("VmRSS:"))
+                source="rss-fallback"
+            except (OSError,ValueError,IndexError):
+                pass
+    return total,source
+
+
 def sample():
     try:
         lines=Path("/proc/net/dev").read_text().splitlines()[2:]
@@ -118,12 +145,7 @@ def sample():
     except (OSError,IndexError,ValueError):
         pass
     try:
-        rss=0
-        for path in Path("/proc").glob("[0-9]*/status"):
-            try:
-                rss+=sum(int(s.split()[1])*1024 for s in path.read_text().splitlines() if s.startswith("VmRSS:"))
-            except OSError:
-                pass
+        rss,method=working_memory()
         tmp=sum(p.stat().st_size for p in Path("/tmp").rglob("*") if p.is_file() and not p.is_symlink())
         # TemporaryFile spools on Linux are unlinked while still consuming space.
         seen=set()
@@ -136,6 +158,11 @@ def sample():
             except OSError:
                 pass
         with local() as db:
+            if not get(db,"method") or (rss>=400000000 and get(db,"peak_day")!=today()):
+                print("LF worker memory",method,rss,"tmp",tmp,flush=True)
+                put(db,"method",method)
+                if rss>=400000000:
+                    put(db,"peak_day",today())
             for k,n in (("rss",rss),("tmp",tmp)):
                 db.execute("INSERT INTO meter VALUES(?,?,?) ON CONFLICT(day,k) DO UPDATE SET v=max(v,excluded.v)",(today(),k,n))
     except OSError:

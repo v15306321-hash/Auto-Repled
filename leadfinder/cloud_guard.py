@@ -77,4 +77,14 @@ async def preflight():
 
 if __name__=="__main__":
     import asyncio
-    asyncio.run(preflight())
+    import sys
+    if sys.argv[1:]==["--launch"]:
+        if os.getenv("LF_MODE")!="live" or not os.getenv("LF_EPOCH"):
+            raise RuntimeError("Missing live generation")
+        async def launch_checks():
+            await asyncio.wait_for(preflight(),timeout=210)
+        asyncio.run(launch_checks())
+        guard()
+        os.execv(sys.executable,[sys.executable,"-u","autopilot.py"])
+    else:
+        asyncio.run(preflight())
