@@ -138,8 +138,23 @@ def run_command(args: list[str], timeout: float, log_path: Path, stop=lambda: Fa
     log_path.parent.mkdir(parents=True, exist_ok=True)
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     with open(log_path, "wb") as fh:
-        proc = subprocess.Popen([python_exe(), *args], cwd=HERE, stdout=fh, stderr=subprocess.STDOUT,
-                                env=child_env(), creationflags=flags)
+        env = child_env()
+        # Keep normal child output private. Only the cloud finder receives a
+        # separate descriptor for aggregate progress, never for general logging.
+        progress_fd = None
+        if os.name == "posix" and args[:2] == ["finder.py", "run"] and env.get("LF_EPOCH"):
+            try:
+                progress_fd = os.dup(1)
+                env["LF_PROGRESS_FD"] = str(progress_fd)
+            except OSError:
+                pass
+        try:
+            extra = {"pass_fds": (progress_fd,)} if progress_fd is not None else {}
+            proc = subprocess.Popen([python_exe(), *args], cwd=HERE, stdout=fh, stderr=subprocess.STDOUT,
+                                    env=env, creationflags=flags, **extra)
+        finally:
+            if progress_fd is not None:
+                os.close(progress_fd)
         deadline = time.monotonic() + timeout
         while True:
             try:

@@ -324,6 +324,17 @@ def todo_for_run(queries: list[tuple[str, str, str]], done: set[str], limit: int
     return todo[:limit] if limit else todo
 
 
+def search_progress(event: str, completed: int, planned: int) -> None:
+    """Report only fixed event labels and counts to the cloud supervisor."""
+    fd = os.getenv("LF_PROGRESS_FD")
+    if not fd or not os.getenv("LF_EPOCH") or event not in {"started", "response", "budget", "wait", "error", "complete"}:
+        return
+    try:
+        os.write(int(fd), f"LF autopilot search {event} {completed}/{planned}\n".encode("ascii"))
+    except (ValueError, OSError, OverflowError):
+        pass
+
+
 async def discover(client, state: State, queries, with_accounts: bool = True) -> None:
     progress = getattr(state, "progress", None)
     todo = queries if progress is not None else [q for q in queries if q[0] not in state.queries_done]
@@ -347,6 +358,8 @@ async def discover(client, state: State, queries, with_accounts: bool = True) ->
         state.queries_done.add(q)
         if progress is not None:
             progress["done"] += 1
+            if live and (i in (1, 10) or i % 100 == 0):
+                search_progress("response", progress["done"], len(progress["tasks"]))
             progress["channels"] += added_ch
             progress["users"] += added_us
             if topic_id:
@@ -618,6 +631,8 @@ async def cmd_run(args) -> None:
                         args.max_queries or config.SEARCH_QUERIES_PER_RUN) if day else None
     if batch:
         queries = [q for row in batch["rows"].values() for q in row["tasks"][row["done"]:]]
+        search_progress("started", sum(r["done"] for r in batch["rows"].values()),
+                        sum(len(r["tasks"]) for r in batch["rows"].values()))
     by_country: dict[str, int] = {}
     for q in queries:
         name = config.COUNTRIES.get(config.country_of(q[2]), {}).get("name", "?")
@@ -639,6 +654,7 @@ async def cmd_run(args) -> None:
             state.limits=quota.search_limits(quota.view(), left)
             if quota.search_full(state.limits):
                 row.update(status="budget",ended=daily.now().isoformat())
+                search_progress("budget", row["done"], len(row["tasks"]))
                 continue
         client = make_client(name)
         try:
@@ -699,6 +715,8 @@ async def cmd_run(args) -> None:
         finally:
             if row:
                 row["ended"] = daily.now().isoformat()
+                search_progress("complete" if row["status"] == "done" else row["status"],
+                                row["done"], len(row["tasks"]))
                 print("LF search", name, row["status"], row["done"], "/", len(row["tasks"]), flush=True)
             state.save(force=True)
             if batch and os.getenv("LF_EPOCH"):
