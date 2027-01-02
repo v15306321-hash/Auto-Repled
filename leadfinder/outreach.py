@@ -438,6 +438,10 @@ async def _deliver(client, item: dict, st: OutreachState, now: datetime,
         if entity is None:
             st.failed[item["id"]] = {"recipient": contact_label(item).lstrip("@"), "reason": "нет такого человека", "date": today}
             return "failed"
+        peer_id=getattr(entity,"id",None)
+        if peer_id is not None and any(str(r.get("peer_id"))==str(peer_id) for r in st.sent.values()):
+            st.skipped[item["id"]]={"recipient":chosen,"reason":"контакт зарезервирован","date":today}
+            return "skipped"
         if await client.get_messages(entity, limit=1):
             st.skipped[item["id"]] = {"recipient": chosen, "reason": "уже есть переписка", "date": today}
             return "skipped"
@@ -758,6 +762,9 @@ def _args_plan(args, state: finder.State, st: OutreachState):
     cities = finder.resolve_cities(args.cities)
     niches = finder.resolve_niches(args.niches, [])
     now = datetime.now(rules.TASHKENT)
+    if getattr(state,"layer",None) and os.getenv("LF_EPOCH"):
+        import working_state, cloud_store
+        working_state.supplement(state, os.getenv("LF_SEARCH_DAY") or now.date().isoformat(), cloud_store)
     items, stats = build_plan(state.candidates, niches, cities, args.top, now,
                               skip=load_skip(), done=st.done_recipients())
     # второй номер или юзер того же заведения: ему уже писали, узнаём по названию

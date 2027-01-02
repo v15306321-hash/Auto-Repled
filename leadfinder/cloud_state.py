@@ -48,7 +48,13 @@ def load(state):
     with state.path.open("rb") as f:
         state.queries_done=set(ijson.items(f,"queries_done.item"))
         f.seek(0)
-        state.daily=next(ijson.items(f,"daily"),None)
+        state.daily=native(next(ijson.items(f,"daily"),None))
+        f.seek(0)
+        state.layer=next(ijson.items(f,"layer"),None)
+        if state.layer:
+            import hashlib
+            f.seek(0)
+            state.committed=hashlib.file_digest(f,"sha256").hexdigest()
         f.seek(0)
         for key,row in ijson.kvitems(f,"candidates"):
             state.candidates[key]=Candidate(native(row),state.spool)
@@ -60,11 +66,15 @@ def write(state,path):
         json.dump(getattr(state,"daily",None),f,ensure_ascii=False)
         f.write(',"queries_done":')
         json.dump(sorted(state.queries_done),f,ensure_ascii=False)
+        if getattr(state,"layer",None):
+            f.write(',"layer":')
+            json.dump(state.layer,f)
         # Keep daily progress and each group of candidates in independent blocks.
         f.write(',"candidates":{\n')
         # Large files have fixed hash buckets. Removing an item must not shift
         # the remaining encrypted blocks. JSON whitespace represents empty buckets.
-        groups = [[] for _ in range(4096 if len(state.candidates)>128 else 1)]
+        count = 1024 if getattr(state,"layer",None) else (4096 if len(state.candidates)>128 else 1)
+        groups = [[] for _ in range(count)]
         for key in state.candidates:
             groups[zlib.crc32(key.encode())%len(groups)].append(key)
         first=True

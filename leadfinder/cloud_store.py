@@ -87,18 +87,20 @@ def previous_blocks(path,sid,checksum):
         pass
     return []
 
-def put(db,sid,path,*,state_hash=None):
-    name=path.name
-    incremental=state_hash is not None and name!="autopilot.json"
-    previous=previous_blocks(path,sid,state_hash) if incremental else []
+def put(db,sid,path,*,state_hash=None,layer_name=None,hint=None):
+    name=layer_name or path.name
+    if layer_name and not re.fullmatch(r"lf-work-[0-9]{6}[.]json",name):
+        raise ValueError("Invalid layer destination")
+    incremental=bool(layer_name) or (state_hash is not None and name!="autopilot.json")
+    previous=previous_blocks(hint or path,sid,state_hash) if incremental and state_hash else []
     blocks=[]
-    if not previous:
+    if not previous and not layer_name:
         db.execute("DELETE FROM lf_blob WHERE snapshot=%s AND split_part(name,':',1)=%s",(sid,name))
     with path.open("rb") as f, db.cursor() as cursor:
         def parts():
             i=0
             while True:
-                block=(f.readline(1048576) if incremental and name=="state.json"
+                block=(f.readline(1048576) if incremental and (name=="state.json" or layer_name)
                        else f.read(32768 if incremental else 1048576))
                 if not block and i:
                     break
@@ -113,7 +115,7 @@ def put(db,sid,path,*,state_hash=None):
             quota.record("upload",sum(len(row[2])+96 for row in batch))
             cursor.executemany("""INSERT INTO lf_blob VALUES(%s,%s,%s)
                 ON CONFLICT(snapshot,name) DO UPDATE SET body=excluded.body""",batch)
-    if len(previous)>len(blocks):
+    if len(previous)>len(blocks) or (layer_name and not previous and state_hash):
         db.execute("""DELETE FROM lf_blob WHERE snapshot=%s AND split_part(name,':',1)=%s
                       AND split_part(name,':',2)::int >= %s""",(sid,name,len(blocks)))
     return blocks
@@ -122,7 +124,7 @@ def digest(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f,"sha256").hexdigest()
 
-def validate(root):
+def validate(root,*,layered=False):
     import ijson
     if not REQUIRED.issubset(p.name for p in root.iterdir()):
         raise ValueError("Incomplete snapshot")
@@ -130,7 +132,7 @@ def validate(root):
         if f.name=="state.json":
             with f.open("rb") as stream:
                 counts=sum(1 for _ in ijson.kvitems(stream,"candidates",use_float=False))
-            if not counts:
+            if not counts and not layered:
                 raise ValueError("No candidates")
         elif f.suffix==".json":
             json.loads(f.read_bytes())
@@ -214,13 +216,20 @@ def repair(db,sid,local,target,expected):
         return False
 
 
-def restore(sid,root,*,index=False,cache=None):
+def restore(sid,root,*,index=False,cache=None,layered=False):
     root.mkdir(parents=True,exist_ok=True)
     if any(root.iterdir()):
         raise RuntimeError("Refusing to overwrite existing data")
     with connect() as db:
         raw=db.execute("SELECT manifest FROM lf_snapshot WHERE id=%s FOR SHARE",(sid,)).fetchone()[0]
         manifest=json.loads(unpack(sid,"manifest",raw))
+        if layered:
+            import sys
+            if __package__:
+                from . import working_state
+            else:
+                import working_state
+            expected,archive_size=working_state.select_files(db,sid,root,manifest,sys.modules[__name__])
         if cache is not None:
             # Only trust content matching the authenticated, locked database manifest.
             for name in list(manifest):
@@ -263,9 +272,13 @@ def restore(sid,root,*,index=False,cache=None):
                 raise ValueError("Corrupt data")
         if manifest:
             raise ValueError("Missing data")
-    validate(root)
     for name,parts in blocks.items():
         save_index(root/name,sid,sums[name],parts)
+    if layered:
+        working_state.finish(root,expected,sys.modules[__name__],sid)
+    validate(root,layered=layered)
+    if layered:
+        return archive_size
 
 def active(db,sid,epoch):
     row=db.execute("SELECT manifest FROM lf_snapshot WHERE id=%s AND active AND epoch=%s FOR UPDATE",
@@ -284,6 +297,8 @@ def check():
         active(db,sid,epoch)
 
 def checkpoint(path):
+    if os.getenv("LF_EPOCH") and (path.name=="state.json" or path.name.startswith("lf-work-")):
+        raise RuntimeError("Only the versioned writer can update live search state")
     if not os.environ.get("LF_EPOCH") or path.parent.resolve()!=ROOT or not valid(path.name):
         return
     sid,epoch=identity()
@@ -336,7 +351,17 @@ if __name__=="__main__":
                 print("LF worker admitted",flush=True)
                 claim(sid)
             cache=Path(os.environ["LF_CACHE"]) if mode=="live" and os.getenv("LF_CACHE") else None
-            restore(sid,work/"data",index=mode=="live",cache=cache)
+            if mode=="live":
+                before=quota.view()["today"].get("snapshot",0)
+                archived=restore(sid,work/"data",index=True,cache=cache,layered=True)
+                with connect() as db:
+                    quota.sync(db)
+                status=quota.view()
+                neon=status["resources"]["neon"]
+                print("LF worker compact restore bytes",status["today"].get("snapshot",0)-before,
+                      "archive",archived,"day",neon["day"],"limit",neon["limit"],flush=True)
+            else:
+                restore(sid,work/"data")
             if cache:
                 # Parent owns the scratch directory. Keep only the validated workspace.
                 old=cache.resolve() if cache.is_symlink() else None

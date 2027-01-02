@@ -144,8 +144,15 @@ def sample():
 
 def amounts(row):
     return dict(render=max(row["tx"],row["upload"]+row["telegram"]+row["connections"]),
-                neon=row["snapshot"]+row["video"]+row["reports"]+row["connections"]+row["reads"],
+                neon=row["snapshot"]+row["legacy_restore"]+row["video"]+row["reports"]+row["connections"]+row["reads"],
                 cu=round(row["seconds"]/14400,5))
+
+
+def daily_cap(day,resource):
+    # Approved one-day allowance for the transition from a full legacy restore.
+    if day=="2027-01-02" and resource=="neon":
+        return 195000000
+    return DAILY[resource]
 
 
 def view():
@@ -154,6 +161,10 @@ def view():
     daily,month=Counter(),Counter()
     with local() as db:
         for d,k,v in db.execute("SELECT day,k,v FROM meter WHERE day>=?",(day[:7]+"-01",)):
+            # Old container high-water marks are not current RSS/disk usage.
+            # Traffic counters still accumulate across all generations.
+            if k in ("base:rss","base:tmp"):
+                continue
             k=k.removeprefix("base:")
             if k in ("rss","tmp"):
                 month[k]=max(month[k],v)
@@ -168,7 +179,7 @@ def view():
     data={}
     for k,n in amounts(daily).items():
         m=amounts(month)[k]
-        data[k]=dict(day=n,month=m,cap=MONTH[k],limit=DAILY[k],
+        data[k]=dict(day=n,month=m,cap=MONTH[k],limit=daily_cap(day,k),
                      days=round(max(0,MONTH[k]-m)*elapsed/n,1) if n else None)
     return dict(resources=data,today=dict(daily),month=dict(month),pause=blocked(),
                 until=marker("until"),day=day)
@@ -203,6 +214,17 @@ def sync(db):
                  jsonb_each_text(counts) WHERE worker<>%s AND day>=%s GROUP BY day,key""",
                  (uid,today()[:7]+"-01")):
                 cache.execute("INSERT OR REPLACE INTO meter VALUES(?,?,?)",(d.isoformat(),"base:"+k,int(v)))
+            # The Jan 2 legacy worker finished a full restore before its next
+            # meter sync. Carry only the unreported part of that measured load.
+            # A separate meter field survives restarts without rewriting history.
+            if today()=="2027-01-02":
+                booked=cache.execute("""SELECT coalesce(sum(v),0) FROM meter
+                        WHERE day=? AND k IN ('base:snapshot','base:legacy_restore','legacy_restore')""",
+                        (today(),)).fetchone()[0]
+                if booked<146424068:
+                    cache.execute("""INSERT INTO meter(day,k,v) VALUES(?,'legacy_restore',?)
+                                ON CONFLICT(day,k) DO UPDATE SET v=v+excluded.v""",
+                                (today(),146424068-booked))
             put(cache,"loaded",1)
         put(cache,"synced",int(time.time()))
 

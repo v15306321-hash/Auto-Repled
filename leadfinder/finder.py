@@ -103,10 +103,10 @@ class State:
             import cloud_state, cloud_store, time
             if not force and time.monotonic() - getattr(self, "_saved", -1000) < 900:
                 return
-            tmp = self.path.with_suffix(".tmp")
-            cloud_state.write(self, tmp)
-            fsutil.replace_retrying(tmp, self.path)
-            cloud_store.checkpoint(self.path)
+            import working_state
+            if not getattr(self,"layer",None) or getattr(self,"read_only_reserve",False):
+                raise RuntimeError("No writable search layer")
+            working_state.publish(self,cloud_store,cloud_state.write)
             self._saved = time.monotonic()
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -327,7 +327,7 @@ def todo_for_run(queries: list[tuple[str, str, str]], done: set[str], limit: int
 def search_progress(event: str, completed: int, planned: int) -> None:
     """Report only fixed event labels and counts to the cloud supervisor."""
     fd = os.getenv("LF_PROGRESS_FD")
-    if not fd or not os.getenv("LF_EPOCH") or event not in {"started", "response", "budget", "wait", "error", "complete"}:
+    if not fd or not os.getenv("LF_EPOCH") or event not in {"started", "response", "saved", "budget", "wait", "error", "complete"}:
         return
     try:
         os.write(int(fd), f"LF autopilot search {event} {completed}/{planned}\n".encode("ascii"))
@@ -369,6 +369,15 @@ async def discover(client, state: State, queries, with_accounts: bool = True) ->
                     state.save(force=True)
                     priority.poll(state.daily)
                     choice = None
+        if live and i == 1:
+            # Record the owner before the first durable per-account save.
+            owner=next((k for k,v in state.daily["rows"].items() if v is progress),None)
+            if owner:
+                for c in state.candidates.values():
+                    if c.get("found_day")==state.daily["day"]:
+                        c.setdefault("account",owner)
+            state.save(force=True)
+            search_progress("saved", progress["done"], len(progress["tasks"]))
         if i % 10 == 0 or i == len(todo):
             state.save()
             chans = sum(1 for c in state.candidates.values() if c["kind"] == "channel")
@@ -493,6 +502,10 @@ async def enrich_pending(client, state: State, channel_limit: int, account_limit
     failures = 0
     for i, c in enumerate(todo, 1):
         budget_check(state)
+        if getattr(state,"layer",None):
+            import working_state
+            if state.spool.seek(0,2)>=working_state.POST_LIMIT:
+                break  # Carry incomplete enrichment to the next window.
         try:
             if c["kind"] == "channel":
                 await enrich_channel(client, c)
@@ -625,7 +638,8 @@ async def cmd_run(args) -> None:
     import daily
     day = os.getenv("LF_SEARCH_DAY")
     if day and os.getenv("LF_EPOCH"):
-        import cold
+        import cold, working_state
+        working_state.rotate(state,day)
         cold.maintain(state)
     batch = daily.begin(state, day, sessions, build_queries(cities, niches),
                         args.max_queries or config.SEARCH_QUERIES_PER_RUN) if day else None

@@ -457,9 +457,20 @@ def run_forever(dry_run: bool = False) -> None:
             keep_awake()
             try:
                 action = pilot.tick()
-                if os.getenv("LF_EPOCH") and (action != "idle" or not getattr(pilot, "reported", False)):
-                    print("LF autopilot", action, flush=True)
-                    pilot.reported = True
+                if os.getenv("LF_EPOCH") and action != getattr(pilot, "reported_action", None):
+                    if action=="budget" and os.getenv("LF_RUNTIME"):
+                        import quota
+                        usage=quota.view()
+                        reasons=[k for k,r in usage["resources"].items()
+                                 if r["day"]>=r["limit"] or r["month"]>=r["cap"]]
+                        if usage["today"].get("rss",0)>=400000000:
+                            reasons.append("rss")
+                        if usage["today"].get("tmp",0)>=500000000:
+                            reasons.append("tmp")
+                        print("LF autopilot budget", ",".join(reasons) or "pause",flush=True)
+                    else:
+                        print("LF autopilot", action, flush=True)
+                    pilot.reported_action = action
             except Exception:                                 # любой сбой не должен убивать автопилот
                 if os.getenv("LF_EPOCH"):
                     print("LF autopilot error",type(sys.exc_info()[1]).__name__,flush=True)
